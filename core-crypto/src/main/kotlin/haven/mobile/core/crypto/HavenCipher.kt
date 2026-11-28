@@ -5,9 +5,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import timber.log.Timber
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.GeneralSecurityException
+import java.security.MessageDigest
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -147,7 +149,7 @@ class HavenCipherImpl @javax.inject.Inject constructor() : HavenCipher {
                 buffer.skip(CHUNK_HEADER_SIZE)
                 val encrypted = buffer.consume(length)
                 val iv = deriveChunkIv(requireNotNull(baseIv), index)
-                emit(aesGcmDecrypt(key, iv, encrypted, aad))
+                emit(aesGcmDecrypt(key, iv, encrypted, aad, chunkIndex = index, framing = "chunked-stream"))
                 expectedIndex++
             }
         }
@@ -169,7 +171,7 @@ class HavenCipherImpl @javax.inject.Inject constructor() : HavenCipher {
                 val iv = baseIv ?: throw HavenError.PlaybackDecryptFailed("Stream ended before the IV")
                 val body = buffer.consume(buffer.available)
                 if (body.isEmpty()) throw HavenError.PlaybackDecryptFailed("Stream ended before any ciphertext")
-                emit(aesGcmDecrypt(key, iv, body, aad))
+                emit(aesGcmDecrypt(key, iv, body, aad, chunkIndex = null, framing = "legacy-stream"))
             }
 
             Framing.UNDECIDED -> throw HavenError.PlaybackDecryptFailed(
@@ -233,7 +235,14 @@ class HavenCipherImpl @javax.inject.Inject constructor() : HavenCipher {
             if (index != expectedIndex) {
                 throw HavenError.PlaybackDecryptFailed("Chunk order mismatch: expected $expectedIndex, got $index")
             }
-            val plain = aesGcmDecrypt(key, deriveChunkIv(baseIv, index), data.copyOfRange(body, body + length), aad)
+            val plain = aesGcmDecrypt(
+                key,
+                deriveChunkIv(baseIv, index),
+                data.copyOfRange(body, body + length),
+                aad,
+                chunkIndex = index,
+                framing = "chunked-buffer",
+            )
             parts.add(plain)
             total += plain.size
             offset = body + length
@@ -255,7 +264,7 @@ class HavenCipherImpl @javax.inject.Inject constructor() : HavenCipher {
             throw HavenError.PlaybackDecryptFailed("Payload too short to be AES-GCM")
         }
         val iv = data.copyOfRange(0, BASE_IV_SIZE)
-        return aesGcmDecrypt(key, iv, data.copyOfRange(BASE_IV_SIZE, data.size), aad)
+        return aesGcmDecrypt(key, iv, data.copyOfRange(BASE_IV_SIZE, data.size), aad, chunkIndex = null, framing = "legacy-buffer")
     }
 
     private fun deriveChunkIv(baseIv: ByteArray, chunkIndex: Int): ByteArray {
@@ -273,6 +282,8 @@ class HavenCipherImpl @javax.inject.Inject constructor() : HavenCipher {
         iv: ByteArray,
         ciphertextAndTag: ByteArray,
         aad: ByteArray?,
+        chunkIndex: Int?,
+        framing: String,
     ): ByteArray {
         return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -280,12 +291,27 @@ class HavenCipherImpl @javax.inject.Inject constructor() : HavenCipher {
             if (aad != null) cipher.updateAAD(aad)
             cipher.doFinal(ciphertextAndTag)
         } catch (e: GeneralSecurityException) {
+            val keySha = MessageDigest.getInstance("SHA-256").digest(key).toHex()
+            val chunkLabel = chunkIndex?.toString() ?: "legacy"
+            val ivHex = iv.toHex()
+            Timber.w(
+                e,
+                "aesGcmDecrypt failed framing=%s chunk=%s iv=%s ctLen=%d keySha=%s",
+                framing,
+                chunkLabel,
+                ivHex,
+                ciphertextAndTag.size,
+                keySha,
+            )
             throw HavenError.PlaybackDecryptFailed(
-                "${e::class.java.simpleName}: ${e.message ?: "AES-GCM decryption failed"}",
+                "${e::class.java.simpleName}: ${e.message ?: "AES-GCM decryption failed"} " +
+                    "[$framing chunk=$chunkLabel iv=$ivHex ctLen=${ciphertextAndTag.size} keySha=${keySha.take(16)}]",
                 e,
             )
         }
     }
+
+    private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it.toInt() and 0xFF) }
 }
 
 /**

@@ -50,21 +50,27 @@ pub fn unwrap_content_key(
     derivation_input: &[u8],
     encrypted_aes_key_b64: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let tsk = TransportSecretKey::deserialize(transport_secret).map_err(|e| e.to_string())?;
-    let dpk =
-        DerivedPublicKey::deserialize(verification_key).map_err(|e| format!("{e:?}"))?;
-    let enc_key = EncryptedVetKey::deserialize(encrypted_vet_key).map_err(|e| e.to_string())?;
-    let vet_key = enc_key.decrypt_and_verify(&tsk, &dpk, derivation_input)?;
+    let tsk = TransportSecretKey::deserialize(transport_secret)
+        .map_err(|e| format!("transport_secret.deserialize: {e}"))?;
+    let dpk = DerivedPublicKey::deserialize(verification_key)
+        .map_err(|e| format!("verification_key.deserialize: {e:?}"))?;
+    let enc_key = EncryptedVetKey::deserialize(encrypted_vet_key)
+        .map_err(|e| format!("encrypted_vet_key.deserialize: {e}"))?;
+    let vet_key = enc_key
+        .decrypt_and_verify(&tsk, &dpk, derivation_input)
+        .map_err(|e| format!("vetkd.decrypt_and_verify: {e}"))?;
 
     let b64 = std::str::from_utf8(encrypted_aes_key_b64)
-        .map_err(|_| "encryptedAesKey is not valid UTF-8".to_string())?;
+        .map_err(|_| "sealed_key.utf8: encryptedAesKey is not valid UTF-8".to_string())?;
     let ibe_bytes = base64::Engine::decode(
         &base64::engine::general_purpose::STANDARD,
         b64.trim(),
     )
-    .map_err(|_| "encryptedAesKey is not valid base64".to_string())?;
-    let ibe = IbeCiphertext::deserialize(&ibe_bytes).map_err(|e| e.to_string())?;
-    ibe.decrypt(&vet_key).map_err(|e| e.to_string())
+    .map_err(|_| "sealed_key.base64: encryptedAesKey is not valid base64".to_string())?;
+    let ibe = IbeCiphertext::deserialize(&ibe_bytes)
+        .map_err(|e| format!("ibe.deserialize: {e}"))?;
+    ibe.decrypt(&vet_key)
+        .map_err(|e| format!("ibe.decrypt: {e}"))
 }
 
 #[derive(Debug)]

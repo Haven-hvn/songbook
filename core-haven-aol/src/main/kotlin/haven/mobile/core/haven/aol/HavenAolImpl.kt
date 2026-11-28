@@ -40,6 +40,11 @@ open class HavenAolImpl @Inject constructor(
 
     override val canisterId: String get() = config.canisterId
 
+    /** Last non-secret unwrap summary per item id for UI-visible decrypt diagnostics. */
+    private val unlockDiags = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    override fun lastUnlockDiag(itemId: String): String? = unlockDiags[itemId]
+
     /**
      * Serializes every wallet signature this singleton requests.
      *
@@ -221,18 +226,23 @@ open class HavenAolImpl @Inject constructor(
             if (aesKey.size != 32) {
                 return Result.failure(HavenError.PlaybackDecryptFailed("The sealed key unwrapped to the wrong size."))
             }
+            val keySha = java.security.MessageDigest.getInstance("SHA-256").digest(aesKey).toHex()
+            val derivHex = derivation.toHex()
+            val vkPrefix = java.util.Base64.getEncoder().encodeToString(keys.verificationKey).take(16)
+            unlockDiags[item.id] = "v1 requestDecryptionKey chain=$chainVariant thr=$thresholdNorm deriv=${derivHex.take(16)} vk=$vkPrefix keySha=${keySha.take(16)}"
             // TEMP-DIAG (mp3 bad_decrypt): the unwrap can succeed with a wrong key when the
             // request/derivation inputs disagree with the wrap identity (IBE gives garbage,
             // not an error). Log everything needed to compare against the CLI-side repro:
             // expected derivation 6ab58693… and key sha256 27baa5f2… for the Sepolia mp3.
             timber.log.Timber.d(
-                "sealed unlock diag chain=%s token=%s thr=%s cid=%s deriv=%s keySha=%s",
+                "sealed unlock diag chain=%s token=%s thr=%s cid=%s deriv=%s vk=%s keySha=%s",
                 chainVariant,
                 sealed.tokenAddress,
                 thresholdNorm,
                 sealed.cid,
-                derivation.toHex(),
-                java.security.MessageDigest.getInstance("SHA-256").digest(aesKey).toHex(),
+                derivHex,
+                vkPrefix,
+                keySha,
             )
             aesKeyCache.put(cacheKey, aesKey)
             Result.success(aesKey)
@@ -402,20 +412,22 @@ open class HavenAolImpl @Inject constructor(
         val inputs = epochInputsOrError(sealed, address).getOrElse { return Result.failure(it) }
         ensureEpochKeysLoaded(address)
         val lock = epochUnlocksMutex.withLock { epochLocks.getOrPut(inputs.key) { Mutex() } }
+        var unlockSource = "cached"
         val unlock = lock.withLock {
             epochUnlocksMutex.withLock { epochUnlocks[inputs.key] }
                 ?: run {
                     inputs.key.marketCapTarget?.let { target ->
                         marketCapGate(inputs, target)?.let { return Result.failure(it) }
                     }
-                    requestEpochUnlock(inputs, session, address).getOrElse { return Result.failure(it) }
+                    unlockSource = "fresh"
+                    requestEpochUnlock(inputs, session, address, item.id, sealed.cid).getOrElse { return Result.failure(it) }
                         .also { fresh ->
                             epochUnlocksMutex.withLock { epochUnlocks[inputs.key] = fresh }
                             persistEpochKeys(address)
                         }
                 }
         }
-        return unwrapWithEpochUnlock(item, sealed, inputs, unlock, cacheKey)
+        return unwrapWithEpochUnlock(item, sealed, inputs, unlock, cacheKey, unlockSource)
     }
 
     /**
@@ -473,7 +485,10 @@ open class HavenAolImpl @Inject constructor(
         inputs: EpochInputs,
         session: WalletSession,
         address: String,
+        itemId: String,
+        cid: String,
     ): Result<EpochUnlock> {
+        val method = if (inputs.key.marketCapTarget == null) "requestDecryptionKeyV3" else "requestDecryptionKeyV4"
         val transport = vetKdUnwrap.generateTransportKeypair().getOrElse {
             timber.log.Timber.w(it, "VetKD transport keypair failed")
             return Result.failure(HavenError.Internal("Could not prepare the sealed unlock."))
@@ -512,20 +527,64 @@ open class HavenAolImpl @Inject constructor(
                 HavenError.InvalidSignatureFormat("The wallet returned an unusable signature."),
             )
             val record = buildEpochCandidRequest(inputs, address, transport.publicKey, nonceNat, sigBytes)
-            val method = if (target == null) "requestDecryptionKeyV3" else "requestDecryptionKeyV4"
             val replyArg = callCanister(method, dev.ic.kotlin.candid.CandidEncoder.encode(listOf(record)))
-                .getOrElse { return Result.failure(it) }
+                .getOrElse { err ->
+                    timber.log.Timber.w(
+                        err,
+                        "sealed unlock diag ver=%d method=%s chain=%s token=%s thr=%s epoch=%s reqEpoch=%s cid=%s deriv=%s stage=canister_call item=%s",
+                        inputs.key.protocol,
+                        method,
+                        inputs.key.chainVariant,
+                        inputs.key.tokenAddress,
+                        inputs.key.threshold,
+                        inputs.key.epoch,
+                        inputs.requestEpoch,
+                        cid,
+                        inputs.derivationInput.toHex(),
+                        itemId,
+                    )
+                    return Result.failure(err)
+                }
             val decoded = try {
                 dev.ic.kotlin.candid.CandidDecoder.decode(replyArg)
             } catch (_: Exception) {
                 null
             } ?: return Result.failure(HavenError.CanisterCallFailed("Canister returned an unreadable response."))
-            val keys = parseGateKeyResult(decoded).getOrElse { return Result.failure(it) }
+            val keys = parseGateKeyResult(decoded).getOrElse { err ->
+                timber.log.Timber.w(
+                    err,
+                    "sealed unlock diag ver=%d method=%s chain=%s token=%s thr=%s epoch=%s reqEpoch=%s cid=%s deriv=%s stage=canister_reply item=%s",
+                    inputs.key.protocol,
+                    method,
+                    inputs.key.chainVariant,
+                    inputs.key.tokenAddress,
+                    inputs.key.threshold,
+                    inputs.key.epoch,
+                    inputs.requestEpoch,
+                    cid,
+                    inputs.derivationInput.toHex(),
+                    itemId,
+                )
+                return Result.failure(err)
+            }
             return Result.success(EpochUnlock(keys.encryptedKey, transport.secretKey.copyOf(), keys.verificationKey))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            timber.log.Timber.w(e, "Sealed v%s unlock failed", inputs.key.protocol)
+            timber.log.Timber.w(
+                e,
+                "sealed unlock diag ver=%d method=%s chain=%s token=%s thr=%s epoch=%s reqEpoch=%s cid=%s deriv=%s stage=request_exception item=%s",
+                inputs.key.protocol,
+                method,
+                inputs.key.chainVariant,
+                inputs.key.tokenAddress,
+                inputs.key.threshold,
+                inputs.key.epoch,
+                inputs.requestEpoch,
+                cid,
+                inputs.derivationInput.toHex(),
+                itemId,
+            )
             return Result.failure(HavenError.CanisterCallFailed("Haven couldn't unlock this sealed item."))
         } finally {
             transport.secretKey.fill(0)
@@ -574,7 +633,17 @@ open class HavenAolImpl @Inject constructor(
         inputs: EpochInputs,
         unlock: EpochUnlock,
         cacheKey: String,
+        unlockSource: String,
     ): Result<ByteArray> {
+        val method = if (inputs.key.marketCapTarget == null) "requestDecryptionKeyV3" else "requestDecryptionKeyV4"
+        val vkPrefix = java.util.Base64.getEncoder().encodeToString(unlock.verificationKey).take(24)
+        val derivHex = inputs.derivationInput.toHex()
+        val epochPart = if (inputs.key.epoch == inputs.requestEpoch) {
+            "epoch=${inputs.key.epoch}"
+        } else {
+            "epoch=${inputs.key.epoch}(req=${inputs.requestEpoch})"
+        }
+        val baseSummary = "v${sealed.version} $method $unlockSource ${inputs.key.chainVariant} thr=${inputs.key.threshold} $epochPart deriv=${derivHex.take(16)} vk=${vkPrefix.take(16)}"
         // unwrapContentKey zeroes the transport secret it is handed — pass copies so the
         // cached unlock keeps serving the rest of the bucket.
         val aesKey = vetKdUnwrap.unwrapContentKey(
@@ -586,12 +655,72 @@ open class HavenAolImpl @Inject constructor(
                 sealedKeyUtf8 = sealed.encryptedAesKey.toByteArray(Charsets.UTF_8),
             ),
         ).getOrElse {
-            timber.log.Timber.w(it, "VetKD v%s unwrap failed for %s", inputs.key.protocol, item.id)
-            return Result.failure(HavenError.PlaybackDecryptFailed("The sealed key would not open (${it.message})."))
+            val stage = it.message?.substringBefore(": ")?.takeIf { s -> s.isNotBlank() } ?: "unwrap"
+            unlockDiags[item.id] = "$baseSummary stage=$stage"
+            timber.log.Timber.w(
+                it,
+                "sealed unlock diag ver=%d method=%s src=%s chain=%s token=%s thr=%s epoch=%s reqEpoch=%s cid=%s deriv=%s vk=%s stage=%s item=%s",
+                sealed.version,
+                method,
+                unlockSource,
+                inputs.key.chainVariant,
+                inputs.key.tokenAddress,
+                inputs.key.threshold,
+                inputs.key.epoch,
+                inputs.requestEpoch,
+                sealed.cid,
+                derivHex,
+                vkPrefix,
+                stage,
+                item.id,
+            )
+            return Result.failure(
+                HavenError.PlaybackDecryptFailed("The sealed key would not open (${it.message}) [$baseSummary]."),
+            )
         }
+        val keySha = java.security.MessageDigest.getInstance("SHA-256").digest(aesKey).toHex()
         if (aesKey.size != 32) {
-            return Result.failure(HavenError.PlaybackDecryptFailed("The sealed key unwrapped to the wrong size."))
+            unlockDiags[item.id] = "$baseSummary keyLen=${aesKey.size} keySha=${keySha.take(16)}"
+            timber.log.Timber.w(
+                "sealed unlock diag ver=%d method=%s src=%s chain=%s token=%s thr=%s epoch=%s reqEpoch=%s cid=%s deriv=%s vk=%s keySha=%s keyLen=%d stage=wrong_key_size item=%s",
+                sealed.version,
+                method,
+                unlockSource,
+                inputs.key.chainVariant,
+                inputs.key.tokenAddress,
+                inputs.key.threshold,
+                inputs.key.epoch,
+                inputs.requestEpoch,
+                sealed.cid,
+                derivHex,
+                vkPrefix,
+                keySha,
+                aesKey.size,
+                item.id,
+            )
+            return Result.failure(
+                HavenError.PlaybackDecryptFailed("The sealed key unwrapped to the wrong size (${aesKey.size}) [$baseSummary]."),
+            )
         }
+        unlockDiags[item.id] = "$baseSummary keySha=${keySha.take(16)}"
+        // TEMP-DIAG (v3/v4 bad_decrypt): log derivation, vk prefix, and key SHA-256 (never key
+        // material) so an AEADBadTagException can be correlated directly against CLI vectors.
+        timber.log.Timber.d(
+            "sealed unlock diag ver=%d method=%s src=%s chain=%s token=%s thr=%s epoch=%s reqEpoch=%s cid=%s deriv=%s vk=%s keySha=%s item=%s",
+            sealed.version,
+            method,
+            unlockSource,
+            inputs.key.chainVariant,
+            inputs.key.tokenAddress,
+            inputs.key.threshold,
+            inputs.key.epoch,
+            inputs.requestEpoch,
+            sealed.cid,
+            derivHex,
+            vkPrefix,
+            keySha,
+            item.id,
+        )
         aesKeyCache.put(cacheKey, aesKey)
         return Result.success(aesKey)
     }
@@ -1178,6 +1307,7 @@ open class HavenAolImpl @Inject constructor(
     override suspend fun clearFor(walletAddress: String) {
         // Only this wallet's keys: clearing one identity must not evict another's.
         aesKeyCache.clearForWallet(walletAddress)
+        unlockDiags.clear()
         // Durable copy goes first and must not fail closed: a disconnect that
         // only wiped memory would leave the persisted unlock resumable on the
         // next connect.

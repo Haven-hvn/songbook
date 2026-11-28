@@ -39,4 +39,11 @@ interface HavenAol {
      */
     suspend fun attestationPublicKey(): Result<ByteArray>
     suspend fun clearFor(walletAddress: String)
+
+    /**
+     * Compact non-secret diagnostic summary from the most recent sealed key unwrap for [itemId]
+     * (version, method, derivation/vk/key SHA prefixes — never key material). Appended to
+     * `PLAYBACK_DECRYPT_FAILED` errors so on-device testers can diagnose bad-tag failures without logcat.
+     */
+    fun lastUnlockDiag(itemId: String): String? = null
 }

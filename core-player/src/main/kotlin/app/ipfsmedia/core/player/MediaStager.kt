@@ -335,14 +335,29 @@ class MediaStager @Inject constructor(
         publish(key, StageState.Working(StageStep.FETCHING, totalBytes = total))
 
         // Retrieval serves the stored CAR file; the payload is what was uploaded.
-        val payload = havenCache.stream(piece).stripCarContainer()
+        var carReceived = 0L
+        var carEmitted = 0L
+        val payload = havenCache.stream(piece).stripCarContainer { received, emitted ->
+            carReceived = received
+            carEmitted = emitted
+        }
         val step = if (contentKey != null) StageStep.UNLOCKING else StageStep.PREPARING
         val plaintext = if (contentKey != null) havenCipher.decryptStream(contentKey, payload, null) else payload
         val progress = ProgressGate()
         return plaintextSpool.write(piece.pieceCid, plaintext) { written ->
             if (progress.shouldReport(written)) publish(key, StageState.Working(step, written, total))
         }.getOrElse { error ->
-            throw error.toStagingException(key, if (contentKey != null) "PLAYBACK_DECRYPT_FAILED" else "CACHE_WRITE_FAILED")
+            if (contentKey != null) {
+                Timber.tag(TAG).w(
+                    "decrypt diag id=%s pieceCid=%s carRecv=%d carEmit=%d",
+                    key,
+                    piece.pieceCid,
+                    carReceived,
+                    carEmitted,
+                )
+                throw withDecryptDiag(error.toStagingException(key, "PLAYBACK_DECRYPT_FAILED"), key, piece.pieceCid, carReceived, carEmitted)
+            }
+            throw error.toStagingException(key, "CACHE_WRITE_FAILED")
         }
     }
 
@@ -357,6 +372,8 @@ class MediaStager @Inject constructor(
         publish(key, StageState.Working(StageStep.FETCHING, totalBytes = total))
         val progress = ProgressGate()
         var keyFailure: Throwable? = null
+        var carReceived = 0L
+        var carEmitted = 0L
         val transform: PieceTransform = if (media.isEncrypted) {
             havenCipher.decryptOnStore(
                 key = {
@@ -372,6 +389,10 @@ class MediaStager @Inject constructor(
                         publish(key, StageState.Working(StageStep.UNLOCKING, written, total))
                     }
                 },
+                onCarProgress = { received, emitted ->
+                    carReceived = received
+                    carEmitted = emitted
+                },
             )
         } else {
             stripOnStore { written ->
@@ -381,8 +402,36 @@ class MediaStager @Inject constructor(
             }
         }
         return havenCache.file(piece, transform).getOrElse { error ->
+            if (keyFailure == null && media.isEncrypted) {
+                Timber.tag(TAG).w(
+                    "decrypt diag id=%s pieceCid=%s carRecv=%d carEmit=%d",
+                    key,
+                    piece.pieceCid,
+                    carReceived,
+                    carEmitted,
+                )
+                throw withDecryptDiag(error.toStagingException(key, "PLAYBACK_DECRYPT_FAILED"), key, piece.pieceCid, carReceived, carEmitted)
+            }
             throw (keyFailure ?: error).toStagingException(key, "PLAYBACK_DECRYPT_FAILED")
         }
+    }
+
+    /** Appends non-secret unlock + piece/CAR context to `PLAYBACK_DECRYPT_FAILED` so it surfaces in the UI. */
+    private fun withDecryptDiag(
+        base: StagingException,
+        recordKey: String,
+        pieceCid: String,
+        carReceived: Long,
+        carEmitted: Long,
+    ): StagingException {
+        if (base.code != "PLAYBACK_DECRYPT_FAILED") return base
+        val unlock = havenAol.lastUnlockDiag(recordKey)
+        val suffix = buildString {
+            append("[piece=").append(pieceCid.take(16)).append(" car=").append(carReceived).append('/').append(carEmitted).append(']')
+            if (!unlock.isNullOrBlank()) append(" [").append(unlock).append(']')
+        }
+        val detail = listOfNotNull(base.detail?.takeIf { it.isNotBlank() }, suffix).joinToString(" ")
+        return StagingException(base.recordKey, base.code, detail, base.cause)
     }
 
     /**
