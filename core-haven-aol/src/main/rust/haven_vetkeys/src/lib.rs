@@ -162,13 +162,13 @@ pub extern "system" fn Java_haven_mobile_core_haven_aol_vetkeys_VetKeysNative_na
             let pub_arr = env
                 .byte_array_from_slice(&public)
                 .or_throw("copying public key")?;
-            env.set_object_array_element(&out, 0, &pub_arr)
+            out.set_element(env, 0, &pub_arr)
                 .or_throw("storing public key")?;
             let sec_arr = env
                 .byte_array_from_slice(&secret)
                 .or_throw("copying secret")?;
             secret.zeroize();
-            env.set_object_array_element(&out, 1, &sec_arr)
+            out.set_element(env, 1, &sec_arr)
                 .or_throw("storing secret")?;
             Ok(out)
         })

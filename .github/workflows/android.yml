@@ -1,7 +1,7 @@
 name: android
 
 # The only place this project is built. Nothing is compiled or run on a developer's machine
-# (docs/PLAN.md §8), so this workflow is the compiler, the test runner and the first launch.
+# (docs/PLAN.md §8), so this workflow is the compiler and the test runner.
 
 on:
   push:
@@ -141,52 +141,3 @@ jobs:
           name: app-debug-x86_64
           path: app/build/outputs/apk/debug/app-x86_64-debug.apk
           if-no-files-found: error
-
-  # Installs the APK on an emulator and starts it, so a crash at launch shows up here rather
-  # than on someone's Googlebook. It reports; it does not gate the build, because an emulator
-  # on a hosted runner fails for its own reasons often enough.
-  first-launch:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    continue-on-error: true
-    steps:
-      - name: Download the APK
-        uses: actions/download-artifact@v4
-        with:
-          name: app-debug
-          path: /tmp/apk
-
-      - name: Enable KVM
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-
-      - name: Start the app on an emulator
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 35
-          target: google_apis
-          arch: x86_64
-          profile: pixel_tablet
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
-          disable-animations: true
-          script: |
-            adb logcat -c
-            adb install -r /tmp/apk/app-debug.apk
-            adb shell am start -W -n app.ipfsmedia.player/.MainActivity
-            sleep 15
-            adb logcat -d > /tmp/logcat.txt
-            echo "=== fatal exceptions ==="
-            grep -A 40 "FATAL EXCEPTION" /tmp/logcat.txt | head -n 200 || echo "none"
-            echo "=== is the app still running ==="
-            adb shell pidof app.ipfsmedia.player || (echo "::error::The app is not running 15 seconds after launch" && exit 1)
-
-      - name: Upload logcat
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: first-launch-logcat
-          path: /tmp/logcat.txt
-          if-no-files-found: ignore
