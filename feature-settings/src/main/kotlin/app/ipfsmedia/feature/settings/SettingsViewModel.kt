@@ -37,13 +37,13 @@ data class SettingsUiState(
     /** Bytes, or [AUTOMATIC_QUOTA] for "size it from free space". */
     val quotaBytes: Long = AUTOMATIC_QUOTA,
     val ttlDays: Int = DEFAULT_TTL_DAYS,
-    val keepUnlocked: Boolean = false,
+    val keepUnlocked: Boolean = true,
     val clearOnDisconnect: Boolean = true,
     val spoolBudgetBytes: Long = DEFAULT_SPOOL_BUDGET_BYTES,
-    /** Chains membership is checked on. Empty is read as "the mainnets", never "none". */
-    val chains: Set<HavenChain> = emptySet(),
-    /** Null is automatic. */
-    val focNetwork: FocChain? = null,
+    /** Chains membership is checked on. Empty is read as Sepolia, never "none". */
+    val chains: Set<HavenChain> = setOf(HavenChain.ETH_SEPOLIA),
+    /** Null is automatic; defaults to Calibration. */
+    val focNetwork: FocChain? = FocChain.CALIBRATION,
 ) {
     companion object {
         const val DEFAULT_TTL_DAYS = 30

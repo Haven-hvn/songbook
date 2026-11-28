@@ -40,6 +40,7 @@ class SettingsRepositoryImpl @Inject constructor(
         private const val FOC_NETWORK_KEY = "foc.network"
         private const val FOC_NETWORK_CALIBRATION = "calibration"
         private const val FOC_NETWORK_MAINNET = "mainnet"
+        private const val FOC_NETWORK_AUTO = "auto"
         private const val SEPARATOR = ","
         /** Automatic (`AUTOMATIC_QUOTA`): foc sizes the cache from free space. */
         private const val DEFAULT_QUOTA_BYTES = 0L
@@ -73,7 +74,8 @@ class SettingsRepositoryImpl @Inject constructor(
             when (prefs[stringPreferencesKey(FOC_NETWORK_KEY)]) {
                 FOC_NETWORK_CALIBRATION -> FocChain.CALIBRATION
                 FOC_NETWORK_MAINNET -> FocChain.MAINNET
-                else -> null
+                FOC_NETWORK_AUTO -> null
+                else -> FocChain.CALIBRATION
             }
         }
 
@@ -84,7 +86,7 @@ class SettingsRepositoryImpl @Inject constructor(
         scopedFlow(CLEAR_BASE, DEFAULT_CLEAR_ON_DISCONNECT) { it.toBooleanStrictOrNull() }
 
     override val keepUnlocked: Flow<Boolean> =
-        scopedFlow(KEEP_BASE, false) { it.toBooleanStrictOrNull() }
+        scopedFlow(KEEP_BASE, true) { it.toBooleanStrictOrNull() }
 
     override val spoolBudgetBytes: Flow<Long> =
         scopedFlow(SPOOL_BASE, haven.mobile.core.cache.DEFAULT_SPOOL_BUDGET_BYTES) { raw ->
@@ -102,7 +104,7 @@ class SettingsRepositoryImpl @Inject constructor(
                     ?.toSet()
                 // Empty or unreadable falls back to the defaults: a stored value that no longer
                 // parses must not leave a reader with nothing checked and no explanation.
-                stored?.takeIf { it.isNotEmpty() } ?: HavenChain.mainnets.toSet()
+                stored?.takeIf { it.isNotEmpty() } ?: setOf(HavenChain.ETH_SEPOLIA)
             }
         }
 
@@ -120,7 +122,7 @@ class SettingsRepositoryImpl @Inject constructor(
             when (network) {
                 FocChain.CALIBRATION -> prefs[stringPreferencesKey(FOC_NETWORK_KEY)] = FOC_NETWORK_CALIBRATION
                 FocChain.MAINNET -> prefs[stringPreferencesKey(FOC_NETWORK_KEY)] = FOC_NETWORK_MAINNET
-                null -> prefs.remove(stringPreferencesKey(FOC_NETWORK_KEY))
+                null -> prefs[stringPreferencesKey(FOC_NETWORK_KEY)] = FOC_NETWORK_AUTO
             }
         }
     }

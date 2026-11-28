@@ -275,7 +275,7 @@ class RefreshCoordinator @Inject constructor(
         val names = defs.sortedBy { it.createdAtBlock ?: Long.MAX_VALUE }.associateBy { it.daoKey }
         val previous = userData.getDaoStates().associateBy { it.daoKey }
 
-        val chains = runCatching { settingsRepository.enabledChains.first() }.getOrDefault(HavenChain.mainnets.toSet())
+        val chains = runCatching { settingsRepository.enabledChains.first() }.getOrDefault(setOf(HavenChain.ETH_SEPOLIA))
             .ifEmpty { HavenChain.mainnets.toSet() }
         val check = runCatching { gateAccessChecker.check(address, gates.values.toList(), chains) }.getOrNull()
 
