@@ -76,7 +76,7 @@ kotlinx-datetime = { module = "org.jetbrains.kotlinx:kotlinx-datetime", version.
 kotlinx-serialization = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serialization" }
 kotlinx-serialization-core = { module = "org.jetbrains.kotlinx:kotlinx-serialization-core", version.ref = "serialization" }
 timber = { module = "com.jakewharton.timber:timber", version.ref = "timber" }
-foc-cache = { module = "io.github.haven-hvn:foc-cache", version = "0.4.6" }
+foc-cache = { module = "io.github.haven-hvn:foc-cache", version = "0.5.0" }
 desugar-jdk-libs = { module = "com.android.tools:desugar_jdk_libs", version = "2.1.5" }
 reown-bom = { module = "com.reown:android-bom", version.ref = "reown-bom" }
 reown-core = { module = "com.reown:android-core" }

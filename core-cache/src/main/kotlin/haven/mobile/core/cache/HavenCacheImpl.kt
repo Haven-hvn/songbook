@@ -34,11 +34,12 @@ import javax.inject.Singleton
  *  2. apply the user's quota and TTL, rebuilding the cache when either changes;
  *  3. translate foc failures into the app's [HavenError] taxonomy.
  *
- * **Content integrity is not checked here.** An earlier revision ran a "PieceCID verifier" over every
- * returned buffer, which was both misplaced and misleading: foc already proves possession and
- * integrity through PDP against the storage providers, and the local check that shipped only inspected
- * the CID's string prefix — it would have passed any corrupt buffer whose CID merely started with
- * `baga`. Verification belongs at the layer that holds the proofs, so it stays in foc.
+ * **Content integrity is not checked here.** foc-cache 0.5.0 can verify PieceCIDv2
+ * commitments (FRC-0069) itself, but its `verifyPieceCid` switch is all-or-nothing and
+ * fails closed on non-v2 CIDs before even a local hit. Songbook's catalog is mixed:
+ * gated records carry PieceCIDv2 (`bafkzcib…`) while every clear record is IPFS-only
+ * (`bafkre…`, `ipfsIndexed`), so the switch is off below and HTTP/range/length checks
+ * are what foc enforces until foc grows a per-ref verification mode (0.5.1 follow-up).
  */
 @Singleton
 class HavenCacheImpl @Inject constructor(
@@ -109,10 +110,20 @@ class HavenCacheImpl @Inject constructor(
                     probeTimeout = Duration.ofSeconds(5),
                     // java.time.Duration has no INFINITE; ~1000 years is longer than any process lives.
                     registryCacheTtl = Duration.ofDays(365_000),
+                    // See class KDoc: mixed v2/IPFS catalog, so foc's all-or-nothing
+                    // fail-closed PieceCIDv2 gate must stay off or clear records break.
+                    verifyPieceCid = false,
+                    // 0.5.0 defaults otherwise: multi-SP Range striping on for pieces
+                    // >= ~1 MiB, FilBeam FALLBACK_ONLY (never in bulk striping unless a
+                    // ref opts in via cdnEnabled), auto connectivity monitoring on.
                 ),
             )
+            // foc-cache 0.5.0 registers a ConnectivityManager callback at construction
+            // (autoMonitorConnectivity), so a replaced instance must be closed, not dropped.
+            val previous = focCache
             focCache = created
             key = desired
+            if (previous !== created) runCatching { previous?.close() }
             return created
         }
     }
@@ -190,6 +201,7 @@ class HavenCacheImpl @Inject constructor(
                     deleteModeDir(walletAddress, keepUnlocked = false)
                     deleteModeDir(walletAddress, keepUnlocked = true)
                     if (key?.walletAddress == walletAddress.lowercase()) {
+                        runCatching { focCache?.close() }
                         focCache = null
                         key = null
                     }
@@ -204,6 +216,7 @@ class HavenCacheImpl @Inject constructor(
                 runCatching {
                     deleteModeDir(walletAddress, keepUnlocked = true)
                     if (key?.walletAddress == walletAddress.lowercase() && key?.keepUnlocked == true) {
+                        runCatching { focCache?.close() }
                         focCache = null
                         key = null
                     }
