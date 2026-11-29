@@ -5,6 +5,7 @@ import cloud.filecoin.foc.cache.AutoQuota
 import cloud.filecoin.foc.cache.Config
 import cloud.filecoin.foc.cache.FocChain
 import cloud.filecoin.foc.cache.PieceTransform
+import cloud.filecoin.foc.cache.PieceVerificationMode
 import timber.log.Timber
 import cloud.filecoin.foc.cache.FocCache
 import cloud.filecoin.foc.cache.PieceRef
@@ -34,12 +35,12 @@ import javax.inject.Singleton
  *  2. apply the user's quota and TTL, rebuilding the cache when either changes;
  *  3. translate foc failures into the app's [HavenError] taxonomy.
  *
- * **Content integrity is not checked here.** foc-cache 0.5.0 can verify PieceCIDv2
- * commitments (FRC-0069) itself, but its `verifyPieceCid` switch is all-or-nothing and
- * fails closed on non-v2 CIDs before even a local hit. Songbook's catalog is mixed:
- * gated records carry PieceCIDv2 (`bafkzcib…`) while every clear record is IPFS-only
- * (`bafkre…`, `ipfsIndexed`), so the switch is off below and HTTP/range/length checks
- * are what foc enforces until foc grows a per-ref verification mode (0.5.1 follow-up).
+ * **Content integrity is foc's job, per ref.** Songbook's catalog is mixed: gated
+ * records carry PieceCIDv2 (`bafkzcib…`) while every clear record is IPFS-only
+ * (`bafkre…`, `ipfsIndexed`). foc-cache 0.5.1's `verificationMode` is set to
+ * `WHEN_PIECE_CID_V2` below, so v2 pieces are FRC-0069-verified before install and
+ * IPFS-only refs retrieve without a commitment check (HTTP/range/length checks
+ * still apply). Nothing verifies in this layer itself.
  */
 @Singleton
 class HavenCacheImpl @Inject constructor(
@@ -110,10 +111,9 @@ class HavenCacheImpl @Inject constructor(
                     probeTimeout = Duration.ofSeconds(5),
                     // java.time.Duration has no INFINITE; ~1000 years is longer than any process lives.
                     registryCacheTtl = Duration.ofDays(365_000),
-                    // See class KDoc: mixed v2/IPFS catalog, so foc's all-or-nothing
-                    // fail-closed PieceCIDv2 gate must stay off or clear records break.
-                    verifyPieceCid = false,
-                    // 0.5.0 defaults otherwise: multi-SP Range striping on for pieces
+                    // See class KDoc: mixed v2/IPFS catalog, verified per ref.
+                    verificationMode = PieceVerificationMode.WHEN_PIECE_CID_V2,
+                    // foc defaults otherwise: multi-SP Range striping on for pieces
                     // >= ~1 MiB, FilBeam FALLBACK_ONLY (never in bulk striping unless a
                     // ref opts in via cdnEnabled), auto connectivity monitoring on.
                 ),
