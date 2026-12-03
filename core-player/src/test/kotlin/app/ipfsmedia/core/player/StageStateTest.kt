@@ -40,6 +40,9 @@ class StageStateTest {
     fun `a dry key service is told apart from a wallet problem`() {
         val dry = HavenError.CanisterCallFailed("Canister is out of cycles")
         assertEquals("CANISTER_OUT_OF_CYCLES", dry.toStagingException("a").code)
+
+        val remoteCallDry = HavenError.CanisterCallFailed("Canister rejected requestDecryptionKeyV3 [IC0406]: could not perform remote call")
+        assertEquals("CANISTER_OUT_OF_CYCLES", remoteCallDry.toStagingException("a").code)
     }
 
     @Test

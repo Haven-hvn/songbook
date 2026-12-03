@@ -6,14 +6,13 @@ import app.ipfsmedia.core.library.AudioChapter
 import app.ipfsmedia.core.library.LibraryRepository
 import app.ipfsmedia.core.library.readId3Chapters
 import cloud.filecoin.foc.cache.PieceRef
-import cloud.filecoin.foc.cache.PieceTransform
 import haven.mobile.core.cache.HavenCache
 import haven.mobile.core.cache.PlaintextSpool
+import haven.mobile.core.cache.UnlockedStore
 import haven.mobile.core.cache.mirror.CachedChapter
 import haven.mobile.core.cache.mirror.MediaRepository
 import haven.mobile.core.crypto.AesKeyCache
 import haven.mobile.core.crypto.HavenCipher
-import haven.mobile.core.crypto.decryptOnStore
 import haven.mobile.core.crypto.stripCarContainer
 import haven.mobile.core.domain.KeyGateVerdict
 import haven.mobile.core.domain.MediaItem
@@ -30,12 +29,12 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -66,35 +65,44 @@ data class Staged(
 )
 
 /**
- * The one path by which anything becomes playable (docs/PLAN.md §9), ported from haven-mobile's
- * `WatchViewModel`:
+ * Modular, checkpointed staging workflow that resolves any upload to a playable local [File].
+ *
+ * Each step in the graph checks its backing store first (idempotent) and persists its own
+ * output artifact before the next step runs, so a failure at any step never discards work
+ * completed by another:
  *
  * ```
- * spool hit ──────────────────────────────────────────────────────────▶ file
- * availability check ─▶ key (cached, or one wallet signature + canister call)
- *   ─▶ foc-cache stream ─▶ strip CAR container ─▶ AES-GCM chunked decrypt ─▶ spool ─▶ file
+ * [0. Playable Lookup] ──(UnlockedStore / PlaintextSpool hit)────────────────────────▶ [4. Index & Emit]
+ *        │ (miss)
+ *        ▼
+ * [1. Gate & Key Stage] ──▶ Access check + Availability check + Wallet sign + Canister
+ *        │                  (Artifact: 32-byte key in AesKeyCache / EpochKeyStore)
+ *        ▼
+ * [2. Piece Fetch Stage] ─▶ foc-cache hit or network fetch
+ *        │                  (Artifact: raw CAR piece in HavenCache)
+ *        ▼
+ * [3. Materialize Stage] ─▶ Strip CAR + AES-GCM decrypt ─▶ UnlockedStore or PlaintextSpool
+ *        │                  (Artifact: playable file on disk)
+ *        ▼
+ * [4. Index & Emit] ──────▶ Parse ID3 chapters + extract cover art + notify listeners
  * ```
  *
- * What differs from the original, and why:
- *
- *  - It is not a view model. The original staged the one item a screen had open. Here the
- *    *player* asks, from its loading thread, for whatever the queue reaches next, so staging is a
- *    process-wide service keyed by record, and concurrent requests for one record share one run.
- *  - It never sends anything to the wallet on its own. haven-mobile stops at a disclosure before
- *    the first signature; so does this, but as a refusal ([StagingException.SIGNATURE_REQUIRED])
- *    the player turns into "stopped here, sign to continue". A queue that advanced in the
- *    background must not be able to raise a signing prompt nobody is looking at.
- *  - A record the last refresh found the wallet is not a member of is refused before any key
- *    request, unless its content is already on the device.
- *  - Uploads with no gate also have their CAR container stripped. Retrieval serves the stored
- *    CAR whether or not the content inside was encrypted; the original passed ungated bytes
- *    through as fetched. Non-CAR bytes are unaffected by the strip.
- *  - Artwork goes to a per-identity store ([ArtworkStore]).
+ * Key properties of this design:
+ *  - **Key acquisition never wastes bandwidth**: when neither key nor piece is local yet, the
+ *    key is acquired *before* downloading so a rejected signature or canister error fails fast.
+ *  - **Background downloads survive key failures**: raw pieces live in [HavenCache] separately
+ *    from decrypted files ([UnlockedStore] / [PlaintextSpool]). If a piece was already fetched,
+ *    a failed signature or canister call leaves the downloaded piece untouched on disk.
+ *  - **Key caches survive download failures**: if acquiring the key succeeds and the subsequent
+ *    download drops mid-way, retrying skips the wallet signature and canister call.
+ *  - **No unsolicited wallet prompts**: gated items without a cached key pause at
+ *    [StagingException.SIGNATURE_REQUIRED] until [approveSignature] grants explicit consent.
  */
 @Singleton
 class MediaStager @Inject constructor(
     private val havenAol: HavenAol,
     private val havenCache: HavenCache,
+    private val unlockedStore: UnlockedStore,
     private val havenCipher: HavenCipher,
     private val plaintextSpool: PlaintextSpool,
     private val aesKeyCache: AesKeyCache,
@@ -111,7 +119,7 @@ class MediaStager @Inject constructor(
 
     private val _staged = MutableSharedFlow<Staged>(extraBufferCapacity = 32)
 
-    /** One event each time a file is confirmed playable through the full path (not the fast path). */
+    /** One event each time a file is confirmed playable through the workflow (not the in-memory fast path). */
     val staged: SharedFlow<Staged> = _staged
 
     private class Task(val job: Deferred<File>) {
@@ -122,6 +130,16 @@ class MediaStager @Inject constructor(
 
     private class RecentFailure(val error: StagingException, val atMillis: Long)
 
+    /** Context shared across workflow stages for one staging request. */
+    private data class StageContext(
+        val recordKey: String,
+        val wallet: String,
+        val media: MediaItem,
+        val piece: PieceRef,
+    ) {
+        val totalBytes: Long? get() = media.sizeBytes ?: piece.size.takeIf { it > 0 }
+    }
+
     /** Guarded by itself. */
     private val tasks = HashMap<String, Task>()
     private val ready = ConcurrentHashMap<String, Ready>()
@@ -129,11 +147,11 @@ class MediaStager @Inject constructor(
     private val recentFailures = ConcurrentHashMap<String, RecentFailure>()
 
     /**
-     * Returns the playable file for [request], fetching and unlocking it if needed.
+     * Returns the playable file for [request], running only the workflow stages whose artifacts
+     * are not already present on the device.
      *
-     * Safe to call from many places at once: requests for one record wait on one run. The run is
-     * cancelled when the last caller waiting on it goes away (the user skipped on), so an
-     * abandoned download does not keep going behind the next one.
+     * Safe to call from many places at once: requests for one record share one run, which is
+     * cancelled only when the last caller waiting on it leaves.
      *
      * @throws StagingException with a stable code for every failure.
      */
@@ -147,7 +165,7 @@ class MediaStager @Inject constructor(
         }
         val task = synchronized(tasks) {
             val task = tasks[key] ?: Task(
-                scope.async(Dispatchers.Default, start = CoroutineStart.LAZY) { run(request) },
+                scope.async(Dispatchers.Default, start = CoroutineStart.LAZY) { executeWorkflow(request) },
             ).also { tasks[key] = it }
             task.waiters++
             task
@@ -167,12 +185,12 @@ class MediaStager @Inject constructor(
 
     /**
      * Whether opening [recordKey] would have to ask the wallet for a signature: it is gated, and
-     * neither its content nor a key for it is already held. Costs no network call.
+     * neither a playable copy nor a key for it is already held. Costs no network call.
      */
     suspend fun needsSignature(recordKey: String): Boolean {
         val media = libraryRepository.mediaItem(recordKey) ?: return false
         val wallet = walletSession.address.value ?: return false
-        return media.isEncrypted && !hasUnlockKey(media, wallet)
+        return media.isEncrypted && !hasLocalPlayableOrKey(media, wallet)
     }
 
     /**
@@ -210,7 +228,7 @@ class MediaStager @Inject constructor(
         _states.value = emptyMap()
     }
 
-    // ── The run ─────────────────────────────────────────────────────────────────────────────
+    // ── Workflow Runner ─────────────────────────────────────────────────────────────────────
 
     private fun fastPath(request: StageRequest): File? {
         val hit = ready[request.recordKey] ?: return null
@@ -225,12 +243,36 @@ class MediaStager @Inject constructor(
         return hit.file
     }
 
-    private suspend fun run(request: StageRequest): File {
+    private suspend fun executeWorkflow(request: StageRequest): File {
         val key = request.recordKey
         try {
-            val file = pipeline(request)
+            val ctx = resolveContext(request)
+
+            // Stage 0: Already materialized as playable plaintext on disk?
+            findPlayableArtifact(ctx.piece.pieceCid)?.let { existing ->
+                val file = indexAndEmitStage(ctx, existing, newlyFetched = false)
+                _states.update { it - key }
+                return file
+            }
+
+            // Stage 1: Ensure decryption key is acquired (if encrypted).
+            // Runs BEFORE network piece fetch so a signature refusal or canister error fails
+            // immediately without wasting bandwidth, while reusing any already-cached key.
+            val contentKey = if (ctx.media.isEncrypted) ensureKeyStage(ctx) else null
+
+            // Stage 2: Ensure the raw CAR piece is in HavenCache.
+            // Independent of decryption: once fetched, the raw bytes stay cached on disk even
+            // if a later stage is cancelled or fails.
+            val pieceFetchedFromNetwork = ensurePieceCachedStage(ctx)
+
+            // Stage 3: Materialize playable plaintext from the cached piece into either
+            // UnlockedStore ("Keep unlocked content" on) or PlaintextSpool (off).
+            val playableFile = materializePlayableStage(ctx, contentKey)
+
+            // Stage 4: Extract chapters & artwork, update residency, and emit Staged.
+            val finished = indexAndEmitStage(ctx, playableFile, newlyFetched = pieceFetchedFromNetwork || havenCache.storesUnlocked())
             _states.update { it - key }
-            return file
+            return finished
         } catch (e: CancellationException) {
             _states.update { states -> if (states[key] is StageState.Working) states - key else states }
             throw e
@@ -248,7 +290,9 @@ class MediaStager @Inject constructor(
         }
     }
 
-    private suspend fun pipeline(request: StageRequest): File {
+    // ── Stage 0: Context & Playable Artifact Lookup ─────────────────────────────────────────
+
+    private suspend fun resolveContext(request: StageRequest): StageContext {
         val key = request.recordKey
         val wallet = walletSession.address.value
             ?: throw StagingException(key, "WALLET_NOT_CONNECTED")
@@ -259,39 +303,15 @@ class MediaStager @Inject constructor(
         if (request.expectedPieceCid != null && request.expectedPieceCid != piece.pieceCid) {
             throw StagingException(key, StagingException.SONG_CHANGED)
         }
+        return StageContext(recordKey = key, wallet = wallet, media = media, piece = piece)
+    }
 
-        // Already staged by an earlier open. No key, no network.
-        plaintextSpool.find(piece.pieceCid)?.let { return finish(media, piece, wallet, it, fetched = false) }
-
-        val unlockedMode = havenCache.storesUnlocked()
-        var signing = false
-        if (media.isEncrypted && !hasUnlockKey(media, wallet)) {
-            // Nothing local opens this, so a key has to be asked for. Three reasons not to, each
-            // cheaper than the request and each with a clearer answer than its refusal.
-            if (libraryRepository.state.value.item(key)?.access == AccessState.NOT_MEMBER) {
-                throw StagingException(key, StagingException.NOT_A_MEMBER)
-            }
-            publish(key, StageState.Working(StageStep.CHECKING_ACCESS))
-            (havenAol.precheck(media) as? HavenError.MarketCapNotReached)?.let {
-                libraryRepository.markNotOpenYet(key)
-                throw StagingException(key, StagingException.NOT_OPEN_YET, null, it)
-            }
-            // Never ask for a signature for content no provider can serve.
-            if (!havenCache.isAvailable(piece)) {
-                throw StagingException(key, StagingException.PIECE_UNAVAILABLE)
-            }
-            if (!consents.remove(key)) {
-                throw StagingException(key, StagingException.SIGNATURE_REQUIRED)
-            }
-            signing = true
+    /** Checks durable [UnlockedStore] (when enabled) and session [PlaintextSpool] for a ready file. */
+    private suspend fun findPlayableArtifact(pieceCid: String): File? {
+        if (havenCache.storesUnlocked()) {
+            unlockedStore.find(pieceCid)?.let { return it }
         }
-
-        val file = if (unlockedMode) {
-            stageUnlocked(media, piece, wallet, signing)
-        } else {
-            stageToSpool(media, piece, wallet, signing)
-        }
-        return finish(media, piece, wallet, file, fetched = true)
+        return plaintextSpool.find(pieceCid)
     }
 
     /** The record as mirrored. Waits briefly for the mirror when the process has only just started. */
@@ -302,117 +322,141 @@ class MediaStager @Inject constructor(
         return state?.item(recordKey)?.media
     }
 
-    /** Staged file, a decrypted copy, or a key already held: any of them means no signature. */
-    private suspend fun hasUnlockKey(media: MediaItem, wallet: String): Boolean {
+    /** Playable copy or key already held locally: any of them means opening needs no signature. */
+    private suspend fun hasLocalPlayableOrKey(media: MediaItem, wallet: String): Boolean {
         val cid = media.pieceRef?.pieceCid ?: return false
-        if (plaintextSpool.find(cid) != null) return true
-        if (havenCache.storesUnlocked() && havenCache.exists(cid)) return true
-        if (aesKeyCache.getSuspend(walletPieceKey(wallet, cid)) != null) return true
-        return havenAol.hasCachedKey(media)
+        if (findPlayableArtifact(cid) != null) return true
+        return havenAol.hasSessionKey(media, aesKeyCache, wallet)
     }
 
-    /** Ciphertext cache mode: stream the piece through the cipher into the spool. */
-    private suspend fun stageToSpool(media: MediaItem, piece: PieceRef, wallet: String, signing: Boolean): File {
-        val key = media.id
-        var contentKey: ByteArray? = null
-        if (media.isEncrypted) {
-            // A cached key costs nothing, so the availability probe is skipped for it; otherwise a
-            // key is never requested for a piece that cannot be fetched.
+    // ── Stage 1: Gate Verification & Key Acquisition ────────────────────────────────────────
+
+    private suspend fun ensureKeyStage(ctx: StageContext): ByteArray {
+        val cacheKey = walletPieceKey(ctx.wallet, ctx.piece.pieceCid)
+        aesKeyCache.getSuspend(cacheKey)?.let { return it }
+
+        // Fast path when HavenAol holds an epoch key in its own store (no wallet signature needed).
+        if (havenAol.hasCachedKey(ctx.media)) {
+            publish(ctx.recordKey, StageState.Working(StageStep.CHECKING_ACCESS))
+            return requestKeyFromService(ctx, cacheKey)
+        }
+
+        // No key is cached locally: verify membership, market-cap precheck, provider availability,
+        // and explicit user signature consent before touching the wallet.
+        if (libraryRepository.state.value.item(ctx.recordKey)?.access == AccessState.NOT_MEMBER) {
+            throw StagingException(ctx.recordKey, StagingException.NOT_A_MEMBER)
+        }
+
+        publish(ctx.recordKey, StageState.Working(StageStep.CHECKING_ACCESS))
+        (havenAol.precheck(ctx.media) as? HavenError.MarketCapNotReached)?.let {
+            libraryRepository.markNotOpenYet(ctx.recordKey)
+            throw StagingException(ctx.recordKey, StagingException.NOT_OPEN_YET, null, it)
+        }
+
+        // Skip network availability probe if the raw piece was already downloaded to HavenCache!
+        if (!havenCache.exists(ctx.piece.pieceCid)) {
             val verdict = gateKeyAcquisition(
-                items = listOf(media),
-                isKeyCached = { havenAol.hasSessionKey(it, aesKeyCache, wallet) },
+                items = listOf(ctx.media),
+                isKeyCached = { false },
                 isAvailable = havenCache::isAvailable,
             ).single().second
             if (verdict == KeyGateVerdict.UNAVAILABLE) {
-                throw StagingException(key, StagingException.PIECE_UNAVAILABLE)
+                throw StagingException(ctx.recordKey, StagingException.PIECE_UNAVAILABLE)
             }
-            contentKey = acquireKey(media, piece, wallet, signing)
         }
 
-        val total = media.sizeBytes ?: piece.size.takeIf { it > 0 }
-        // foc emits nothing until the whole piece is on disk, so the download is one silent
-        // stage. Claiming a fraction here would show 0% for the entire fetch.
-        publish(key, StageState.Working(StageStep.FETCHING, totalBytes = total))
+        if (!consents.remove(ctx.recordKey)) {
+            throw StagingException(ctx.recordKey, StagingException.SIGNATURE_REQUIRED)
+        }
 
-        // Retrieval serves the stored CAR file; the payload is what was uploaded.
+        publish(ctx.recordKey, StageState.Working(StageStep.WAITING_FOR_WALLET))
+        return requestKeyFromService(ctx, cacheKey)
+    }
+
+    private suspend fun requestKeyFromService(ctx: StageContext, cacheKey: String): ByteArray {
+        val contentKey = havenAol.decrypt(ctx.media, walletSession).getOrElse { error ->
+            if (error is HavenError.MarketCapNotReached) libraryRepository.markNotOpenYet(ctx.recordKey)
+            throw error.toStagingException(ctx.recordKey, "CANISTER_CALL_FAILED")
+        }
+        aesKeyCache.putSuspend(cacheKey, contentKey)
+        libraryRepository.clearNotOpenYet(ctx.recordKey)
+        return contentKey
+    }
+
+    // ── Stage 2: Raw Piece Fetch (Idempotent) ───────────────────────────────────────────────
+
+    /**
+     * Ensures the raw piece is installed in [HavenCache]. Returns true if fetched from the
+     * network on this run, or false if it was already cached on disk.
+     */
+    private suspend fun ensurePieceCachedStage(ctx: StageContext): Boolean {
+        if (havenCache.exists(ctx.piece.pieceCid)) return false
+        // foc-cache emits nothing until the whole piece lands on disk, so this stage shows an
+        // indeterminate indicator with total size rather than a fake percentage.
+        publish(ctx.recordKey, StageState.Working(StageStep.FETCHING, totalBytes = ctx.totalBytes))
+        havenCache.fetch(ctx.piece).getOrElse { error ->
+            throw error.toStagingException(ctx.recordKey, "NETWORK_ERROR")
+        }
+        return true
+    }
+
+    // ── Stage 3: Materialize Playable File (CAR Strip + Optional Decrypt) ───────────────────
+
+    private suspend fun materializePlayableStage(ctx: StageContext, contentKey: ByteArray?): File {
+        val keepUnlocked = havenCache.storesUnlocked()
+        val cid = ctx.piece.pieceCid
+
+        // Re-check in case a concurrent caller materialized it while we waited.
+        if (keepUnlocked) {
+            unlockedStore.find(cid)?.let { return it }
+        } else {
+            plaintextSpool.find(cid)?.let { return it }
+        }
+
         var carReceived = 0L
         var carEmitted = 0L
-        val payload = havenCache.stream(piece).stripCarContainer { received, emitted ->
+        val payload = havenCache.stream(ctx.piece).stripCarContainer { received, emitted ->
             carReceived = received
             carEmitted = emitted
         }
         val step = if (contentKey != null) StageStep.UNLOCKING else StageStep.PREPARING
-        val plaintext = if (contentKey != null) havenCipher.decryptStream(contentKey, payload, null) else payload
+        val plaintext: Flow<ByteArray> = if (contentKey != null) {
+            havenCipher.decryptStream(contentKey, payload, null)
+        } else {
+            payload
+        }
+
         val progress = ProgressGate()
-        return plaintextSpool.write(piece.pieceCid, plaintext) { written ->
-            if (progress.shouldReport(written)) publish(key, StageState.Working(step, written, total))
-        }.getOrElse { error ->
+        val onProgress: (Long) -> Unit = { written ->
+            if (progress.shouldReport(written)) {
+                publish(ctx.recordKey, StageState.Working(step, written, ctx.totalBytes))
+            }
+        }
+
+        val writeResult = if (keepUnlocked) {
+            unlockedStore.write(cid, plaintext, onProgress)
+        } else {
+            plaintextSpool.write(cid, plaintext, onProgress)
+        }
+
+        return writeResult.getOrElse { error ->
             if (contentKey != null) {
                 Timber.tag(TAG).w(
                     "decrypt diag id=%s pieceCid=%s carRecv=%d carEmit=%d",
-                    key,
-                    piece.pieceCid,
+                    ctx.recordKey,
+                    cid,
                     carReceived,
                     carEmitted,
                 )
-                throw withDecryptDiag(error.toStagingException(key, "PLAYBACK_DECRYPT_FAILED"), key, piece.pieceCid, carReceived, carEmitted)
-            }
-            throw error.toStagingException(key, "CACHE_WRITE_FAILED")
-        }
-    }
-
-    /**
-     * "Keep unlocked content on this device": foc stores the decrypted file and serves it from
-     * then on. The transform, and the key request inside it, only runs when the piece is not on
-     * the device yet, so a hit costs nothing.
-     */
-    private suspend fun stageUnlocked(media: MediaItem, piece: PieceRef, wallet: String, signing: Boolean): File {
-        val key = media.id
-        val total = media.sizeBytes ?: piece.size.takeIf { it > 0 }
-        publish(key, StageState.Working(StageStep.FETCHING, totalBytes = total))
-        val progress = ProgressGate()
-        var keyFailure: Throwable? = null
-        var carReceived = 0L
-        var carEmitted = 0L
-        val transform: PieceTransform = if (media.isEncrypted) {
-            havenCipher.decryptOnStore(
-                key = {
-                    try {
-                        acquireKey(media, piece, wallet, signing)
-                    } catch (e: Throwable) {
-                        keyFailure = e
-                        throw e
-                    }
-                },
-                onBytesWritten = { written ->
-                    if (progress.shouldReport(written)) {
-                        publish(key, StageState.Working(StageStep.UNLOCKING, written, total))
-                    }
-                },
-                onCarProgress = { received, emitted ->
-                    carReceived = received
-                    carEmitted = emitted
-                },
-            )
-        } else {
-            stripOnStore { written ->
-                if (progress.shouldReport(written)) {
-                    publish(key, StageState.Working(StageStep.PREPARING, written, total))
-                }
-            }
-        }
-        return havenCache.file(piece, transform).getOrElse { error ->
-            if (keyFailure == null && media.isEncrypted) {
-                Timber.tag(TAG).w(
-                    "decrypt diag id=%s pieceCid=%s carRecv=%d carEmit=%d",
-                    key,
-                    piece.pieceCid,
+                throw withDecryptDiag(
+                    error.toStagingException(ctx.recordKey, "PLAYBACK_DECRYPT_FAILED"),
+                    ctx.recordKey,
+                    cid,
                     carReceived,
                     carEmitted,
                 )
-                throw withDecryptDiag(error.toStagingException(key, "PLAYBACK_DECRYPT_FAILED"), key, piece.pieceCid, carReceived, carEmitted)
             }
-            throw (keyFailure ?: error).toStagingException(key, "PLAYBACK_DECRYPT_FAILED")
+            throw error.toStagingException(ctx.recordKey, "CACHE_WRITE_FAILED")
         }
     }
 
@@ -434,31 +478,10 @@ class MediaStager @Inject constructor(
         return StagingException(base.recordKey, base.code, detail, base.cause)
     }
 
-    /**
-     * The content key: the session cache first, else the key service. With [signing] the user has
-     * agreed to a wallet prompt and the stage says so.
-     */
-    private suspend fun acquireKey(media: MediaItem, piece: PieceRef, wallet: String, signing: Boolean): ByteArray {
-        val cacheKey = walletPieceKey(wallet, piece.pieceCid)
-        aesKeyCache.getSuspend(cacheKey)?.let { return it }
-        publish(
-            media.id,
-            StageState.Working(if (signing) StageStep.WAITING_FOR_WALLET else StageStep.CHECKING_ACCESS),
-        )
-        val contentKey = havenAol.decrypt(media, walletSession).getOrElse { error ->
-            if (error is HavenError.MarketCapNotReached) libraryRepository.markNotOpenYet(media.id)
-            throw error.toStagingException(media.id, "CANISTER_CALL_FAILED")
-        }
-        aesKeyCache.putSuspend(cacheKey, contentKey)
-        libraryRepository.clearNotOpenYet(media.id)
-        return contentKey
-    }
+    // ── Stage 4: Metadata Indexing & Completion ─────────────────────────────────────────────
 
-    /**
-     * Shared last step: read what only the file can tell (an album's songs, a picture), remember
-     * the file, and announce it.
-     */
-    private suspend fun finish(media: MediaItem, piece: PieceRef, wallet: String, file: File, fetched: Boolean): File {
+    private suspend fun indexAndEmitStage(ctx: StageContext, file: File, newlyFetched: Boolean): File {
+        val media = ctx.media
         val chapters = if (media.kind == MediaKind.AUDIO) {
             runCatching { resolveChapters(media, file) }.getOrDefault(emptyList())
         } else {
@@ -467,12 +490,10 @@ class MediaStager @Inject constructor(
         if (media.kind == MediaKind.AUDIO || media.kind == MediaKind.VIDEO) {
             runCatching { artwork.extract(media.id, file, isVideo = media.kind == MediaKind.VIDEO) }
         }
-        // Playing is caching: the fetch just filled the piece cache, so touching the row lets
-        // every "on this device" label recompute now instead of at the next refresh.
-        if (fetched) runCatching { mediaRepository.noteAccessed(media.id) }
-        ready[media.id] = Ready(wallet.lowercase(), piece.pieceCid, file)
+        if (newlyFetched) runCatching { mediaRepository.noteAccessed(media.id) }
+        ready[media.id] = Ready(ctx.wallet.lowercase(), ctx.piece.pieceCid, file)
         recentFailures.remove(media.id)
-        _staged.tryEmit(Staged(media.id, piece.pieceCid, chapters, media.durationSeconds?.let { it * 1000 }))
+        _staged.tryEmit(Staged(media.id, ctx.piece.pieceCid, chapters, media.durationSeconds?.let { it * 1000 }))
         return file
     }
 
@@ -508,26 +529,3 @@ class MediaStager @Inject constructor(
         const val REPORT_EVERY_BYTES = 1L shl 20
     }
 }
-
-/**
- * foc-cache transform for an upload with no gate, in "keep unlocked" mode: store the payload
- * rather than the CAR file that wraps it, so the stored file plays as it is.
- */
-internal fun stripOnStore(onBytesWritten: (Long) -> Unit = {}): PieceTransform = PieceTransform { _, input, output ->
-    val wrapped = flow {
-        val buffer = ByteArray(TRANSFORM_CHUNK_BYTES)
-        while (true) {
-            val read = input.read(buffer)
-            if (read <= 0) break
-            emit(buffer.copyOf(read))
-        }
-    }
-    var written = 0L
-    wrapped.stripCarContainer().collect { chunk ->
-        output.write(chunk)
-        written += chunk.size
-        onBytesWritten(written)
-    }
-}
-
-private const val TRANSFORM_CHUNK_BYTES = 256 * 1024

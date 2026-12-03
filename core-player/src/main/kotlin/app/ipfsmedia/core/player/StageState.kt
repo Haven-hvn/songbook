@@ -105,10 +105,23 @@ internal fun Throwable.toStagingException(recordKey: String, fallbackCode: Strin
     }
 }
 
-/** True when the key service itself is dry, rather than the wallet or the gate being at fault. */
+/**
+ * True when the key service itself is dry, rather than the wallet or the gate being at fault.
+ *
+ * ICP reports a dry canister in two shapes depending on how low its balance is:
+ *  - Below freezing threshold: direct `"out of cycles"` / `"IC0504"` / `"IC0207"`.
+ *  - Above freezing threshold, but below the 30B cycle attachment required by `evmRpc.eth_call`
+ *    or `vetkdCanister.vetkd_derive_key`: Motoko's `await (with cycles = ...)` traps with
+ *    `"could not perform remote call"` (`IC0406`).
+ */
 internal fun Throwable.isOutOfCycles(): Boolean {
     val haystack = ((message ?: "") + " " + (cause?.message ?: "")).lowercase()
-    return "out of cycles" in haystack || "out-of-cycles" in haystack || "insufficient cycles" in haystack
+    return "out of cycles" in haystack ||
+        "out-of-cycles" in haystack ||
+        "insufficient cycles" in haystack ||
+        "could not perform remote call" in haystack ||
+        "ic0504" in haystack ||
+        "ic0207" in haystack
 }
 
 private const val MAX_CAUSE_DEPTH = 12

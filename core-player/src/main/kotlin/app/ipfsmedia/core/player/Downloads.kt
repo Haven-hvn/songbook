@@ -8,6 +8,7 @@ import app.ipfsmedia.core.library.UserMessage
 import haven.mobile.core.cache.HavenCache
 import haven.mobile.core.cache.PlaintextSpool
 import haven.mobile.core.cache.SpoolPins
+import haven.mobile.core.cache.UnlockedStore
 import haven.mobile.core.cache.mirror.MediaRepository
 import haven.mobile.core.domain.MediaKind
 import kotlinx.coroutines.CancellationException
@@ -25,7 +26,7 @@ sealed interface DownloadState {
     /** `foc-cache` reports nothing while it fetches, so there is no fraction to show. */
     data object Running : DownloadState
 
-    /** It can only be kept in unlocked form, and unlocking needs a signature the user has not agreed to. */
+    /** Unlocking it for offline storage needs a signature the user has not agreed to yet. */
     data object NeedsSignature : DownloadState
 
     data class Failed(val message: UserMessage) : DownloadState
@@ -33,34 +34,30 @@ sealed interface DownloadState {
 
 /** What this identity's content takes up on the device. */
 data class StorageUse(
-    /** Pieces as fetched: encrypted when gated, unless "keep unlocked" is on. */
+    /** Raw pieces cached via `foc-cache`. */
     val cacheUsedBytes: Long,
-    /** The room the cache may use; what it was sized to when the setting is automatic. */
+    /** The room the piece cache may use; what it was sized to when the setting is automatic. */
     val cacheQuotaBytes: Long,
     val cachedItems: Int,
-    /** Unlocked copies staged for playback. Rebuilt from the cache when needed. */
+    /** Unlocked copies staged for playback or kept unlocked on the device. */
     val stagedBytes: Long,
 )
 
 /**
  * "Download": have an upload on the device before it is wanted (docs/PLAN.md §9).
  *
- * In the default mode this is `foc-cache`'s `fetch`: the piece goes into the cache as stored,
- * encrypted if it is gated, and plays later with no network. Nothing is unlocked, so no
- * signature is needed to download.
- *
- * Two additions:
- *
- *  - An album's songs are only known from its file, so after fetching an album this also reads
- *    its song list, when that costs no signature (the upload has no gate, or a key is already
- *    held) or the user agreed to one. Otherwise the songs appear the first time it is played.
- *  - With "keep unlocked content on this device" on, the store holds one form per piece and
- *    does not record which, so a plain `fetch` would file ciphertext where decrypted files are
- *    expected. In that mode a download goes through the full unlock path instead.
+ * Raw pieces are always fetched into [HavenCache] first without needing a signature, so network
+ * bytes are preserved on disk regardless of whether key acquisition later succeeds or fails:
+ *  - With "Keep unlocked content on this device" off, fetching the piece is the whole download
+ *    (plus opportunistic song-list extraction when no signature is needed).
+ *  - With "Keep unlocked content on this device" on, the fetched piece is then run through
+ *    [MediaStager] to materialize the durable unlocked copy in [UnlockedStore]. If signing or
+ *    the canister fails, retrying skips the download and only retries unlocking.
  */
 @Singleton
 class Downloads @Inject constructor(
     private val havenCache: HavenCache,
+    private val unlockedStore: UnlockedStore,
     private val plaintextSpool: PlaintextSpool,
     private val spoolPins: SpoolPins,
     private val mediaRepository: MediaRepository,
@@ -97,7 +94,10 @@ class Downloads @Inject constructor(
             val pieceCid = library.mediaItem(recordKey)?.pieceRef?.pieceCid
             if (pieceCid != null) {
                 havenCache.remove(pieceCid)
-                if (pieceCid !in spoolPins.snapshot()) plaintextSpool.evict(pieceCid)
+                if (pieceCid !in spoolPins.snapshot()) {
+                    unlockedStore.evict(pieceCid)
+                    plaintextSpool.evict(pieceCid)
+                }
             }
             stager.forget(recordKey)
             mediaRepository.noteResidencyChanged(recordKey)
@@ -117,6 +117,7 @@ class Downloads @Inject constructor(
         }
         val held = library.state.value.items.filter { it.offline != OfflineState.NOT_DOWNLOADED }
         havenCache.clearFor(walletAddress)
+        unlockedStore.clearFor(walletAddress)
         plaintextSpool.clearUnpinned()
         stager.forgetAll()
         held.forEach { mediaRepository.noteResidencyChanged(it.id) }
@@ -124,10 +125,8 @@ class Downloads @Inject constructor(
     }
 
     /**
-     * "Keep unlocked content on this device" was switched. The store holds one form per piece,
-     * so the other mode's content is no use: turning the setting off deletes the unlocked
-     * copies at once, leaving no decrypted file behind. Either way gated items are fetched
-     * again when next opened, and say so by going back to "not downloaded".
+     * "Keep unlocked content on this device" was switched. Turning it off deletes the durable
+     * unlocked copies at once while keeping raw cached downloads in [HavenCache] intact.
      */
     suspend fun unlockedModeChanged(walletAddress: String, enabled: Boolean) {
         synchronized(jobs) {
@@ -135,7 +134,10 @@ class Downloads @Inject constructor(
             jobs.clear()
         }
         val held = library.state.value.items.filter { it.offline != OfflineState.NOT_DOWNLOADED }
-        if (!enabled) runCatching { havenCache.clearUnlockedFor(walletAddress) }
+        if (!enabled) {
+            runCatching { unlockedStore.clearFor(walletAddress) }
+            runCatching { havenCache.clearUnlockedFor(walletAddress) }
+        }
         stager.forgetAll()
         held.forEach { mediaRepository.noteResidencyChanged(it.id) }
         _states.value = emptyMap()
@@ -155,7 +157,7 @@ class Downloads @Inject constructor(
             cacheUsedBytes = space.usedBytes,
             cacheQuotaBytes = space.quotaBytes,
             cachedItems = space.itemCount,
-            stagedBytes = plaintextSpool.usedBytes(),
+            stagedBytes = plaintextSpool.usedBytes() + unlockedStore.usedBytes(),
         )
     }
 
@@ -177,21 +179,29 @@ class Downloads @Inject constructor(
                 AccessState.OPEN, AccessState.MEMBER, AccessState.UNKNOWN -> Unit
             }
 
+            // Stage 1 of Download: Always ensure the raw piece is on disk first (unless an
+            // unlocked copy already exists). This costs no signature, and guarantees a failed
+            // signature or canister call never forces a second download.
+            val alreadyUnlocked = havenCache.storesUnlocked() && unlockedStore.exists(piece.pieceCid)
+            if (!alreadyUnlocked && !havenCache.exists(piece.pieceCid)) {
+                havenCache.fetch(piece).getOrElse { throw it.toStagingException(recordKey, "NETWORK_ERROR") }
+                mediaRepository.noteResidencyChanged(recordKey)
+            }
+
+            // Stage 2 of Download: Materialize unlocked copy (when "keep unlocked" is on) or
+            // opportunistically index album chapters (when "keep unlocked" is off and no
+            // signature is required).
             if (havenCache.storesUnlocked()) {
                 if (approveSignature) stager.approveSignature(recordKey)
                 stager.stage(StageRequest(recordKey))
-            } else {
-                havenCache.fetch(piece).getOrElse { throw it.toStagingException(recordKey, "NETWORK_ERROR") }
-                mediaRepository.noteResidencyChanged(recordKey)
-                if (item.media.kind == MediaKind.AUDIO && !item.songsKnown) {
-                    if (approveSignature) stager.approveSignature(recordKey)
-                    if (approveSignature || !stager.needsSignature(recordKey)) {
-                        try {
-                            stager.stage(StageRequest(recordKey))
-                        } catch (e: StagingException) {
-                            // The download itself succeeded. The songs will show on first play.
-                            stager.clearFailure(recordKey)
-                        }
+            } else if (item.media.kind == MediaKind.AUDIO && !item.songsKnown) {
+                if (approveSignature) stager.approveSignature(recordKey)
+                if (approveSignature || !stager.needsSignature(recordKey)) {
+                    try {
+                        stager.stage(StageRequest(recordKey))
+                    } catch (e: StagingException) {
+                        // The raw download itself succeeded. The songs will show on first play.
+                        stager.clearFailure(recordKey)
                     }
                 }
             }

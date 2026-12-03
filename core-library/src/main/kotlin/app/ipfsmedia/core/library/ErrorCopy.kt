@@ -45,8 +45,8 @@ fun describeError(code: String, detail: String? = null, retryAtMillis: Long? = n
         code,
     )
     "CANISTER_OUT_OF_CYCLES" -> UserMessage(
-        "The key service is out of cycles, so nothing can be unlocked right now.",
-        "This is not about your wallet. It works again once the service is topped up.",
+        "The key service canister (3gzy3-kaaaa-aaaan-q6y6q-cai) is out of cycles, so nothing can be unlocked right now.",
+        "This is not about your wallet. Top up the canister on ICP and try again.",
         code,
     )
     "CANISTER_CALL_FAILED" -> UserMessage(

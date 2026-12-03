@@ -16,6 +16,7 @@ import haven.mobile.core.domain.error.HavenError
 import haven.mobile.core.arkiv.ArkivClient
 import haven.mobile.core.arkiv.ArkivPage
 import haven.mobile.core.cache.HavenCache
+import haven.mobile.core.cache.UnlockedStore
 import haven.mobile.core.collections.CollectionRepository
 import haven.mobile.core.collections.GateAccessChecker
 import haven.mobile.core.collections.gateKeyOrNull
@@ -41,6 +42,7 @@ class MediaRepositoryImpl @Inject constructor(
     private val walletSession: WalletSession,
     private val arkivClient: ArkivClient,
     private val havenCache: HavenCache,
+    private val unlockedStore: UnlockedStore,
     private val settingsRepository: SettingsRepository,
     /**
      * Where the reader's communities actually come from: what the wallet holds.
@@ -460,7 +462,11 @@ class MediaRepositoryImpl @Inject constructor(
     private suspend fun resolveCacheStatus(item: MediaItem): ContentCacheStatus {
         val pieceCid = item.pieceRef?.pieceCid ?: return ContentCacheStatus.UNCACHED
         return try {
-            if (havenCache.exists(pieceCid)) ContentCacheStatus.CACHED else ContentCacheStatus.UNCACHED
+            if (havenCache.exists(pieceCid) || unlockedStore.exists(pieceCid)) {
+                ContentCacheStatus.CACHED
+            } else {
+                ContentCacheStatus.UNCACHED
+            }
         } catch (_: Exception) {
             ContentCacheStatus.UNCACHED
         }
