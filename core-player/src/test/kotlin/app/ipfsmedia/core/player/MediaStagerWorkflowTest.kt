@@ -45,8 +45,8 @@ class MediaStagerWorkflowTest {
     private val walletAddress = MutableStateFlow<String?>(WALLET)
 
     private lateinit var fakeCache: FakeHavenCache
-    private lateinit var fakeUnlocked: FakeFileStore
-    private lateinit var fakeSpool: FakeFileStore
+    private lateinit var fakeUnlocked: FakeUnlockedStore
+    private lateinit var fakeSpool: FakePlaintextSpool
     private lateinit var fakeAol: FakeHavenAol
     private lateinit var aesKeyCache: AesKeyCache
     private lateinit var libraryRepository: LibraryRepository
@@ -63,8 +63,8 @@ class MediaStagerWorkflowTest {
     @BeforeEach
     fun setUp() {
         fakeCache = FakeHavenCache(keepUnlocked = true, remotePieces = mutableMapOf(item.pieceRef!!.pieceCid to rawBytes))
-        fakeUnlocked = FakeFileStore(File(tempDir, "unlocked"))
-        fakeSpool = FakeFileStore(File(tempDir, "spool"))
+        fakeUnlocked = FakeUnlockedStore(File(tempDir, "unlocked"))
+        fakeSpool = FakePlaintextSpool(File(tempDir, "spool"))
         fakeAol = FakeHavenAol(result = Result.success(testKey))
         aesKeyCache = AesKeyCache()
 
@@ -277,13 +277,11 @@ class MediaStagerWorkflowTest {
         override suspend fun clearExpiredFor(walletAddress: String) = Unit
     }
 
-    private class FakeFileStore(private val dir: File) : UnlockedStore, PlaintextSpool {
-        override suspend fun find(pieceCid: String): File? =
+    private open class BaseFileStore(private val dir: File) {
+        fun findFile(pieceCid: String): File? =
             File(dir, "$pieceCid.bin").takeIf { it.isFile && it.length() > 0 }
 
-        override suspend fun exists(pieceCid: String): Boolean = find(pieceCid) != null
-
-        override suspend fun write(
+        suspend fun writeFile(
             pieceCid: String,
             chunks: Flow<ByteArray>,
             onBytesWritten: (Long) -> Unit,
@@ -301,15 +299,35 @@ class MediaStagerWorkflowTest {
             target
         }
 
-        override suspend fun evict(pieceCid: String) {
+        fun evictFile(pieceCid: String) {
             File(dir, "$pieceCid.bin").delete()
         }
 
-        override suspend fun clearFor(walletAddress: String) {
+        fun clearDir() {
             dir.deleteRecursively()
         }
 
-        override suspend fun usedBytes(): Long =
+        fun bytesUsed(): Long =
             dir.listFiles()?.sumOf { it.length() } ?: 0L
+    }
+
+    private class FakeUnlockedStore(dir: File) : BaseFileStore(dir), UnlockedStore {
+        override suspend fun find(pieceCid: String): File? = findFile(pieceCid)
+        override suspend fun exists(pieceCid: String): Boolean = findFile(pieceCid) != null
+        override suspend fun write(pieceCid: String, chunks: Flow<ByteArray>, onBytesWritten: (Long) -> Unit): Result<File> =
+            writeFile(pieceCid, chunks, onBytesWritten)
+        override suspend fun evict(pieceCid: String) = evictFile(pieceCid)
+        override suspend fun clearFor(walletAddress: String) = clearDir()
+        override suspend fun usedBytes(): Long = bytesUsed()
+    }
+
+    private class FakePlaintextSpool(dir: File) : BaseFileStore(dir), PlaintextSpool {
+        suspend fun exists(pieceCid: String): Boolean = findFile(pieceCid) != null
+        override suspend fun find(pieceCid: String): File? = findFile(pieceCid)
+        override suspend fun write(pieceCid: String, chunks: Flow<ByteArray>, onBytesWritten: (Long) -> Unit): Result<File> =
+            writeFile(pieceCid, chunks, onBytesWritten)
+        override suspend fun evict(pieceCid: String) = evictFile(pieceCid)
+        override suspend fun clearFor(walletAddress: String) = clearDir()
+        override suspend fun usedBytes(): Long = bytesUsed()
     }
 }
