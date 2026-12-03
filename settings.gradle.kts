@@ -7,10 +7,10 @@ pluginManagement {
     plugins {
         id("com.android.application") version "9.3.3"
         id("com.android.library") version "9.3.3"
-        id("org.jetbrains.kotlin.android") version "2.3.21"
-        id("org.jetbrains.kotlin.jvm") version "2.3.21"
-        id("org.jetbrains.kotlin.plugin.compose") version "2.3.21"
-        id("org.jetbrains.kotlin.plugin.serialization") version "2.3.21"
+        id("org.jetbrains.kotlin.android") version "2.5.0"
+        id("org.jetbrains.kotlin.jvm") version "2.5.0"
+        id("org.jetbrains.kotlin.plugin.compose") version "2.5.0"
+        id("org.jetbrains.kotlin.plugin.serialization") version "2.5.0"
         id("com.google.devtools.ksp") version "2.3.12"
         id("com.google.dagger.hilt.android") version "2.60.1"
     }
