@@ -50,7 +50,7 @@ fun describeError(code: String, detail: String? = null, retryAtMillis: Long? = n
         code,
     )
     "CANISTER_CALL_FAILED" -> UserMessage(
-        "The key service did not answer.",
+        detail?.takeIf { it.isNotBlank() } ?: "The key service did not answer.",
         "Try again in a moment.",
         code,
     )
