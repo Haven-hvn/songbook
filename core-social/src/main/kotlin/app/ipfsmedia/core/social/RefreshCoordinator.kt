@@ -187,27 +187,27 @@ class RefreshCoordinator @Inject constructor(
      * the hour's budget.
      */
     private suspend fun readBoard(headBlock: Long?, nowMillis: Long): BoardSnapshot? {
-        val entities = mutableListOf<ArkivEntity>()
+        val entitiesByKey = LinkedHashMap<String, ArkivEntity>()
         var cursor: String? = null
-        var atBlock: Long? = null
         var pages = 0
         var head = headBlock
         do {
-            val page = arkivClient.queryEntities(BOARD_QUERY, BOARD_PAGE_SIZE, cursor, atBlock).getOrElse { error ->
+            val page = arkivClient.queryEntities(BOARD_QUERY, BOARD_PAGE_SIZE, cursor, null).getOrElse { error ->
                 Timber.w(error, "Refresh: discussion could not be read")
                 if (error is HavenError.RateLimited) {
                     _state.update { it.copy(rateLimitedUntilMillis = error.retryAtEpochMillis) }
                 }
                 return null
             }
-            entities += page.items
-            if (atBlock == null) atBlock = page.headBlock
+            for (entity in page.items) {
+                entitiesByKey[entity.key] = entity
+            }
             page.headBlock?.let { head = it }
             cursor = page.nextCursor
             pages++
         } while (cursor != null && pages < MAX_BOARD_PAGES)
 
-        val live = entities.filter { entity ->
+        val live = entitiesByKey.values.filter { entity ->
             val expires = entity.expiresAtBlock
             // A node can still return a record whose lease has run out; readers drop it.
             expires == null || head == null || expires > head!!

@@ -67,6 +67,21 @@ class ArkivWireFormatTest {
     }
 
     @Test
+    fun `offset token encodes hex offset and suppresses cursor and atBlock for pruned nodes`() {
+        val firstPage = client.buildArkivQueryBody("q", limit = 100, cursor = null, offset = 0)
+            .optJSONArray("params")!!.optJSONObject(1)!!
+        assertFalse(firstPage.has("offset"), "offset 0 is omitted on the first page")
+        assertFalse(firstPage.has("cursor"))
+        assertFalse(firstPage.has("atBlock"))
+
+        val secondPage = client.buildArkivQueryBody("q", limit = 100, cursor = "offset:100", atBlock = 1476311L)
+            .optJSONArray("params")!!.optJSONObject(1)!!
+        assertEquals("0x64", secondPage.optString("offset"))
+        assertFalse(secondPage.has("cursor"), "offset token must not be sent as a raw cursor")
+        assertFalse(secondPage.has("atBlock"), "offset pages must read head state on pruned nodes")
+    }
+
+    @Test
     fun `row identity and block heights land under reader keys`() {
         val out = normalized(RPC_ROW)
         assertEquals("0x1234", out.optString("id"))

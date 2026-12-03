@@ -38,4 +38,12 @@ class CursorPagingTest {
     fun `full page keeps its cursor`() {
         assertEquals("opaque", next("""{"data":[],"cursor":"opaque"}""", received = 20))
     }
+
+    @Test
+    fun `offset pagination advances on full page and terminates on short page`() {
+        assertEquals("offset:100", client.nextOffsetTokenOrNull(currentOffset = 0, received = 100, pageSize = 100))
+        assertEquals("offset:200", client.nextOffsetTokenOrNull(currentOffset = 100, received = 100, pageSize = 100))
+        assertNull(client.nextOffsetTokenOrNull(currentOffset = 100, received = 62, pageSize = 100))
+        assertNull(client.nextOffsetTokenOrNull(currentOffset = 0, received = 0, pageSize = 100))
+    }
 }
