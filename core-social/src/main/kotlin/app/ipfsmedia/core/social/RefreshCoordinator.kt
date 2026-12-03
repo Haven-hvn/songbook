@@ -189,10 +189,11 @@ class RefreshCoordinator @Inject constructor(
     private suspend fun readBoard(headBlock: Long?, nowMillis: Long): BoardSnapshot? {
         val entities = mutableListOf<ArkivEntity>()
         var cursor: String? = null
+        var atBlock: Long? = null
         var pages = 0
         var head = headBlock
         do {
-            val page = arkivClient.queryEntities(BOARD_QUERY, BOARD_PAGE_SIZE, cursor).getOrElse { error ->
+            val page = arkivClient.queryEntities(BOARD_QUERY, BOARD_PAGE_SIZE, cursor, atBlock).getOrElse { error ->
                 Timber.w(error, "Refresh: discussion could not be read")
                 if (error is HavenError.RateLimited) {
                     _state.update { it.copy(rateLimitedUntilMillis = error.retryAtEpochMillis) }
@@ -200,6 +201,7 @@ class RefreshCoordinator @Inject constructor(
                 return null
             }
             entities += page.items
+            if (atBlock == null) atBlock = page.headBlock
             page.headBlock?.let { head = it }
             cursor = page.nextCursor
             pages++

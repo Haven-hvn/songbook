@@ -116,10 +116,16 @@ class MediaRepositoryImpl @Inject constructor(
                 // Pagination 20 → Room mirror write-through, per-wallet namespaced (MOBILE_V1_REQUIREMENTS M1)
                 // Loops cursor until nextCursor null, matching web dApp 20-per-page
                 var cursor: String? = null
+                var atBlock: Long? = null
                 val allEntities = mutableListOf<MediaMirrorEntity>()
                 do {
-                    val page = arkivClient.listMediaForOwner(owner, pageSize = 20, cursor = cursor)
-                        .getOrElse { return@withContext Result.failure(it) }
+                    val page = arkivClient.listMediaForOwner(
+                        owner = owner,
+                        pageSize = 20,
+                        cursor = cursor,
+                        atBlock = atBlock,
+                    ).getOrElse { return@withContext Result.failure(it) }
+                    if (atBlock == null) atBlock = page.headBlock
                     val entities = page.items.map { item ->
                         item.copy(contentCacheStatus = resolveCacheStatus(item))
                             .toMirrorEntity(walletAddress)
@@ -244,15 +250,18 @@ class MediaRepositoryImpl @Inject constructor(
 
                 openable.forEach { gate ->
                     var cursor: String? = null
+                    var atBlock: Long? = null
                     do {
                         val page = arkivClient.listMediaForCommunity(
                             gate = gate,
                             pageSize = PAGE_SIZE,
                             cursor = cursor,
+                            atBlock = atBlock,
                         ).getOrElse { throwable ->
                             lastFailure = throwable
                             return@forEach
                         }
+                        if (atBlock == null) atBlock = page.headBlock
 
                         persist(page.items, walletAddress)
                         fetchedIds += page.items.map { it.id }
