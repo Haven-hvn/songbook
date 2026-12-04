@@ -16,5 +16,5 @@ dependencies {
     add("implementation", project(":core-player"))
     add("implementation", "androidx.navigation3:navigation3-runtime:1.2.1")
     add("implementation", "com.jakewharton.timber:timber:5.0.1")
-    add("ksp", "com.google.dagger:hilt-compiler:2.60.1")
+    add("ksp", "com.google.dagger:hilt-compiler:2.61")
 }
