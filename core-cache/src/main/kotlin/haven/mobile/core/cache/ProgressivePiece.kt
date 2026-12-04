@@ -353,9 +353,10 @@ class HttpRangeTransport(
 object ProgressiveEndpoints {
     fun urlsFor(ref: PieceRef): List<String> {
         val out = LinkedHashSet<String>()
-        if (ref.ipfsIndexed && ref.unixFsRoot != null) {
-            for (base in ref.providerServiceUrls) out += ipfsUrl(base, ref.unixFsRoot)
-            for (gateway in ref.trustlessGateways) out += ipfsUrl(gateway, ref.unixFsRoot)
+        val unixFsRoot = ref.unixFsRoot
+        if (ref.ipfsIndexed && unixFsRoot != null) {
+            for (base in ref.providerServiceUrls) out += ipfsUrl(base, unixFsRoot)
+            for (gateway in ref.trustlessGateways) out += ipfsUrl(gateway, unixFsRoot)
             return out.toList()
         }
         for (base in ref.providerServiceUrls) out += pieceUrl(base, ref.pieceCid)
