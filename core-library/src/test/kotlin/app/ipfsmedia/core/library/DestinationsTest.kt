@@ -26,7 +26,7 @@ class DestinationsTest {
     fun `the tray for a song is the list in the plan`() {
         val tray = destinationsFor(album.asPayload(), context).filter { it.inTray }
         assertEquals(
-            listOf("Play now", "Play next", "Add to queue", "Favourite", "Download", "Newest", "Recent", "Middle", "New playlist"),
+            listOf("Play now", "Play now (download first)", "Play next", "Add to queue", "Favourite", "Download", "Newest", "Recent", "Middle", "New playlist"),
             labels(tray),
         )
         assertTrue(tray.all { it.enabled })
@@ -45,6 +45,7 @@ class DestinationsTest {
         val options = destinationsFor(locked.asPayload(), context).associateBy { it.destination }
         val reason = locked.lockedReason()
         assertEquals(reason, options.getValue(Destination.PlayNow).refusal)
+        assertEquals(reason, options.getValue(Destination.PlayNowStaged).refusal)
         assertEquals(reason, options.getValue(Destination.PlayNext).refusal)
         assertEquals(reason, options.getValue(Destination.AddToQueue).refusal)
         assertEquals(reason, options.getValue(Destination.Download).refusal)

@@ -20,6 +20,7 @@ dependencies {
     implementation(project(":core-collections"))
     implementation(project(":core-security"))
     implementation(libs.foc.cache)
+    implementation(libs.ic.crypto.fee)
     implementation(libs.kotlinx.coroutines)
     implementation(libs.androidx.core.ktx)
     // The UI holds the controller (a Media3 Player) for video rendering, so these are API.

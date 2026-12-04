@@ -8,6 +8,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import app.ipfsmedia.core.library.EntryKind
 import app.ipfsmedia.core.library.PlayableEntry
+import app.ipfsmedia.core.library.PlaybackMode
 import java.io.File
 
 /**
@@ -27,6 +28,8 @@ internal object QueueItems {
     const val SCHEME = "ipfsmedia"
     const val HOST = "item"
     private const val PARAM_PIECE = "piece"
+    private const val PARAM_MODE = "mode"
+    private const val KEY_MODE = "ipfsmedia.playbackMode"
 
     private const val KEY_UID = "ipfsmedia.uid"
     private const val KEY_RECORD = "ipfsmedia.recordKey"
@@ -48,6 +51,7 @@ internal object QueueItems {
         // A song's times only mean something against the file they were read from.
         val pieceCid = entry.pieceCid
         if (!entry.isWholeFile && pieceCid != null) builder.appendQueryParameter(PARAM_PIECE, pieceCid)
+        if (entry.playbackMode == PlaybackMode.STAGED) builder.appendQueryParameter(PARAM_MODE, PlaybackMode.STAGED.name)
         return builder.build()
     }
 
@@ -55,7 +59,8 @@ internal object QueueItems {
     fun requestOf(uri: Uri): StageRequest? {
         if (uri.scheme != SCHEME || uri.authority != HOST) return null
         val recordKey = uri.lastPathSegment?.takeIf { it.isNotBlank() } ?: return null
-        return StageRequest(recordKey, uri.getQueryParameter(PARAM_PIECE)?.takeIf { it.isNotBlank() })
+        val mode = if (uri.getQueryParameter(PARAM_MODE) == PlaybackMode.STAGED.name) PlaybackMode.STAGED else PlaybackMode.STREAMING
+        return StageRequest(recordKey, uri.getQueryParameter(PARAM_PIECE)?.takeIf { it.isNotBlank() }, mode)
     }
 
     /**
@@ -109,6 +114,7 @@ internal object QueueItems {
                 uploaderAddress = extras.getString(KEY_UPLOADER_ADDRESS).orEmpty(),
                 daoKey = extras.getString(KEY_DAO),
                 durationMs = extras.getLong(KEY_DURATION, UNSET).takeIf { it != UNSET },
+                playbackMode = if (extras.getString(KEY_MODE) == PlaybackMode.STAGED.name) PlaybackMode.STAGED else PlaybackMode.STREAMING,
             ),
         )
     }
@@ -129,6 +135,7 @@ internal object QueueItems {
             putString(KEY_UPLOADER_ADDRESS, entry.uploaderAddress)
             putString(KEY_DAO, entry.daoKey)
             putLong(KEY_DURATION, entry.durationMs ?: UNSET)
+            putString(KEY_MODE, entry.playbackMode.name)
         }
     }
 }

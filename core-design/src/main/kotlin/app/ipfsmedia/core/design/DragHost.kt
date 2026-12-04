@@ -351,6 +351,7 @@ private fun carriedSeed(payload: DragPayload): String = when (payload) {
 /** The icon for a destination, wherever it is listed: the tray, a menu, a button. */
 fun iconFor(destination: Destination) = when (destination) {
     Destination.PlayNow -> AppIcons.Play
+    Destination.PlayNowStaged -> AppIcons.Download
     Destination.PlayNext -> AppIcons.PlayNext
     Destination.AddToQueue, is Destination.QueueAt -> AppIcons.AddToQueue
     Destination.Favourite -> AppIcons.FavouriteOutline

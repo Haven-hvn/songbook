@@ -4,6 +4,7 @@ import app.ipfsmedia.core.library.AccessState
 import app.ipfsmedia.core.library.AppScope
 import app.ipfsmedia.core.library.AudioChapter
 import app.ipfsmedia.core.library.LibraryRepository
+import app.ipfsmedia.core.library.PlaybackMode
 import app.ipfsmedia.core.library.readId3Chapters
 import cloud.filecoin.foc.cache.PieceRef
 import haven.mobile.core.cache.HavenCache
@@ -36,6 +37,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
@@ -53,6 +55,8 @@ data class StageRequest(
      * saved times against the wrong audio.
      */
     val expectedPieceCid: String? = null,
+    /** STREAMING decrypts chunk-by-chunk as the player reads; STAGED writes a plaintext file first. */
+    val playbackMode: PlaybackMode = PlaybackMode.STREAMING,
 )
 
 /** Published when an upload's file has become playable, with what was read from it. */
@@ -208,6 +212,74 @@ class MediaStager @Inject constructor(
         _states.update { states ->
             if (states[recordKey] is StageState.Working) states else states - recordKey
         }
+    }
+
+    /** How one record should be opened by the player: a staged file, or a seekable FEE stream. */
+    sealed interface StreamingPreparation {
+        data class PlayFile(val file: File) : StreamingPreparation
+        class FeeStream(
+            val source: CarFeeRangeSource,
+            val key: ByteArray,
+            val keyIsKek: Boolean,
+            val plaintextLength: Long,
+        ) : StreamingPreparation
+    }
+
+    /**
+     * Opens [request] for progressive playback when possible, staging to a file otherwise.
+     *
+     * Progressive means: key acquired and raw piece fetched exactly as in [stage], then the
+     * player decrypts only the chunks it reads ([FeeStream]) instead of waiting for a whole
+     * plaintext file. Falls back to [stage] for unencrypted records, Scheme 1 blobs (not
+     * seekable), blobs over the 2 GiB range budget, envelopes without a declared plaintext
+     * length, and any piece whose CAR shape the range source cannot index.
+     */
+    suspend fun prepareStreaming(request: StageRequest): StreamingPreparation {
+        if (request.playbackMode == PlaybackMode.STAGED) {
+            return StreamingPreparation.PlayFile(stage(request))
+        }
+        fastPath(request)?.let { return StreamingPreparation.PlayFile(it) }
+        val ctx = resolveContext(request)
+        findPlayableArtifact(ctx.piece.pieceCid)?.let { existing ->
+            indexAndEmitStage(ctx, existing, newlyFetched = false)
+            _states.update { it - request.recordKey }
+            return StreamingPreparation.PlayFile(existing)
+        }
+        val contentKey = if (ctx.media.isEncrypted) ensureKeyStage(ctx) else null
+            ?: return StreamingPreparation.PlayFile(stage(request))
+        ensurePieceCachedStage(ctx)
+        val preparation = runCatching {
+            val carFile = havenCache.file(ctx.piece).getOrThrow()
+            val source = CarFeeRangeSource(carFile)
+            try {
+                val env = dev.ic.kotlin.crypto.fee.Fee.parseEnvelope(
+                    source.readAt(0, minOf(source.size(), STREAM_ENVELOPE_READ_BYTES)),
+                )
+                val plaintextLength = env.plaintextLength?.toLong()
+                require(env.alg == dev.ic.kotlin.crypto.fee.Fee.ALG_STREAM && plaintextLength != null) {
+                    "not a seekable Scheme 2 blob"
+                }
+                StreamingPreparation.FeeStream(
+                    source = source,
+                    key = contentKey.copyOf(),
+                    // Tag 96 wraps the CEK with the KEK; tag 16 uses the key directly as CEK.
+                    keyIsKek = env.tag == FEE_TAG_ENCRYPT,
+                    plaintextLength = plaintextLength,
+                )
+            } catch (e: Exception) {
+                source.close()
+                throw e
+            }
+        }.getOrElse {
+            Timber.tag(TAG).i("progressive playback unavailable for %s, staging instead: %s", request.recordKey, it.message)
+            return StreamingPreparation.PlayFile(stage(request))
+        }
+        // Chapters and artwork are read from a staged file; materialize in the background so
+        // album expansion and cover art still arrive, just after playback has started.
+        if (ctx.media.kind == MediaKind.AUDIO || ctx.media.kind == MediaKind.VIDEO) {
+            scope.launch { runCatching { stage(request) } }
+        }
+        return preparation
     }
 
     /** Drops the remembered file for [recordKey]; used when its download is removed. */
@@ -527,5 +599,7 @@ class MediaStager @Inject constructor(
         const val LIBRARY_WAIT_MS = 15_000L
         const val FAILURE_MEMO_MS = 8_000L
         const val REPORT_EVERY_BYTES = 1L shl 20
+        const val STREAM_ENVELOPE_READ_BYTES = 1024 * 1024
+        const val FEE_TAG_ENCRYPT = 96L
     }
 }

@@ -8,6 +8,9 @@ package app.ipfsmedia.core.library
  */
 sealed interface Destination {
     data object PlayNow : Destination
+
+    /** Play after staging the whole file to disk, instead of streaming it chunk-by-chunk. */
+    data object PlayNowStaged : Destination
     data object PlayNext : Destination
     data object AddToQueue : Destination
 
@@ -97,6 +100,7 @@ private fun mediaOptions(payload: DragPayload.Media, context: DestinationContext
     val locked = payload.lockedReason
     val options = mutableListOf(
         DestinationOption(Destination.PlayNow, "Play now", OptionGroup.PLAY, locked),
+        DestinationOption(Destination.PlayNowStaged, "Play now (download first)", OptionGroup.PLAY, locked),
         DestinationOption(Destination.PlayNext, "Play next", OptionGroup.PLAY, locked),
         DestinationOption(Destination.AddToQueue, "Add to queue", OptionGroup.PLAY, locked),
     )
@@ -142,6 +146,7 @@ private fun playlistOptions(payload: DragPayload.Playlist, context: DestinationC
     val empty = "This playlist is empty".takeIf { payload.entryCount == 0 }
     val options = mutableListOf(
         DestinationOption(Destination.PlayNow, "Play now", OptionGroup.PLAY, empty),
+        DestinationOption(Destination.PlayNowStaged, "Play now (download first)", OptionGroup.PLAY, empty),
         DestinationOption(Destination.PlayNext, "Play next", OptionGroup.PLAY, empty),
         DestinationOption(Destination.AddToQueue, "Add to queue", OptionGroup.PLAY, empty),
     )

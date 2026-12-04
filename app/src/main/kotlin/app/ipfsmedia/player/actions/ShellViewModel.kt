@@ -15,6 +15,7 @@ import app.ipfsmedia.core.library.LibraryState
 import app.ipfsmedia.core.library.Origin
 import app.ipfsmedia.core.library.PUBLIC_GROUP_KEY
 import app.ipfsmedia.core.library.PlayableEntry
+import app.ipfsmedia.core.library.PlaybackMode
 import app.ipfsmedia.core.library.PlaylistChoice
 import app.ipfsmedia.core.library.countOf
 import app.ipfsmedia.core.library.toPlayable
@@ -336,7 +337,7 @@ class ShellViewModel @Inject constructor(
     private suspend fun performMedia(destination: Destination, payload: DragPayload.Media, origin: Origin) {
         val entries = payload.entries
         when (destination) {
-            Destination.PlayNow, Destination.PlayNext, Destination.AddToQueue, is Destination.QueueAt ->
+            Destination.PlayNow, Destination.PlayNowStaged, Destination.PlayNext, Destination.AddToQueue, is Destination.QueueAt ->
                 queue(destination, entries, payload.lockedReason, origin, payload.label)
 
             Destination.Favourite -> {
@@ -445,7 +446,7 @@ class ShellViewModel @Inject constructor(
 
     private suspend fun performPlaylist(destination: Destination, payload: DragPayload.Playlist) {
         when (destination) {
-            Destination.PlayNow, Destination.PlayNext, Destination.AddToQueue, is Destination.QueueAt -> {
+            Destination.PlayNow, Destination.PlayNowStaged, Destination.PlayNext, Destination.AddToQueue, is Destination.QueueAt -> {
                 val entries = userData.getPlaylistEntries(payload.id).map { it.entry.toPlayable() }
                 queue(destination, entries, lockedReason = null, origin = Origin.Library, label = payload.name)
             }
@@ -572,9 +573,14 @@ class ShellViewModel @Inject constructor(
             return
         }
         when (destination) {
-            Destination.PlayNow -> {
+            Destination.PlayNow, Destination.PlayNowStaged -> {
                 val before = player.snapshot()
-                val outcome = player.playEntries(entries)
+                val chosen = if (destination == Destination.PlayNowStaged) {
+                    entries.map { it.copy(playbackMode = PlaybackMode.STAGED) }
+                } else {
+                    entries
+                }
+                val outcome = player.playEntries(chosen)
                 report(outcome, "Playing $label")
                 if (!outcome.nothingAdded && before.entries.size > 1) {
                     // Replacing a queue someone built by hand is the one destructive thing

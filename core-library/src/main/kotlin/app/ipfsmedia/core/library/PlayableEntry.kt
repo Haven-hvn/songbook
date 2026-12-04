@@ -5,6 +5,9 @@ import app.ipfsmedia.core.userdata.EntrySnapshot
 /** What a [PlayableEntry] is. */
 enum class EntryKind { ALBUM, SONG, VIDEO }
 
+/** How a [PlayableEntry] is opened: decrypted chunk-by-chunk as it plays, or staged to a file first. */
+enum class PlaybackMode { STREAMING, STAGED }
+
 /**
  * Something that can be played, queued, put in a playlist or carried: a whole album, one song
  * or a video.
@@ -29,6 +32,8 @@ data class PlayableEntry(
     val uploaderAddress: String,
     val daoKey: String?,
     val durationMs: Long?,
+    /** Chosen per play from the item menu; not part of the entry's identity or saved snapshot. */
+    val playbackMode: PlaybackMode = PlaybackMode.STREAMING,
 ) {
     /** Identity within a queue or selection: the record plus which part of it. */
     val id: String get() = entryId(recordKey, chapterIndex)

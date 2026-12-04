@@ -10,8 +10,6 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.FileDataSource
-import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -116,7 +114,7 @@ class PlaybackService : MediaSessionService() {
         super.onCreate()
         deps = EntryPointAccessors.fromApplication(applicationContext, Dependencies::class.java)
 
-        val dataSources = ResolvingDataSource.Factory(FileDataSource.Factory(), StagingResolver(deps.stager()))
+        val dataSources = FeeAwareDataSourceFactory(deps.stager())
         // Index seeking is the fallback for an MP3 with no usable seek table: a song is a seek
         // into its album's file, so "not seekable" would mean "cannot start".
         val extractors = DefaultExtractorsFactory().setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_INDEX_SEEKING)
