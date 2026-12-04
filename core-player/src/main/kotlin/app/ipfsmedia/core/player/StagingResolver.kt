@@ -76,6 +76,13 @@ internal class FeeAwareDataSource(
                     )
                     delegateSpec = dataSpec
                 }
+                is MediaStager.StreamingPreparation.PlainStream -> {
+                    delegate = RangeSourceDataSource(
+                        source = preparation.source,
+                        lengthBytes = preparation.lengthBytes,
+                    )
+                    delegateSpec = dataSpec
+                }
             }
         }
         inner = delegate

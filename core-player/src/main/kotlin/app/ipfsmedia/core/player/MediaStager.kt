@@ -218,10 +218,16 @@ class MediaStager @Inject constructor(
     sealed interface StreamingPreparation {
         data class PlayFile(val file: File) : StreamingPreparation
         class FeeStream(
-            val source: CarFeeRangeSource,
+            val source: dev.ic.kotlin.crypto.fee.FeeRangeSource,
             val key: ByteArray,
             val keyIsKek: Boolean,
             val plaintextLength: Long,
+        ) : StreamingPreparation
+
+        /** Clear (unencrypted) media served straight from a range source, progressively when downloading. */
+        class PlainStream(
+            val source: dev.ic.kotlin.crypto.fee.FeeRangeSource,
+            val lengthBytes: Long,
         ) : StreamingPreparation
     }
 
@@ -246,7 +252,16 @@ class MediaStager @Inject constructor(
             return StreamingPreparation.PlayFile(existing)
         }
         val contentKey = if (ctx.media.isEncrypted) ensureKeyStage(ctx) else null
-            ?: return StreamingPreparation.PlayFile(stage(request))
+        // True streaming first: when the piece is not yet cached whole but has a directly
+        // addressable endpoint, start playing from the bytes already down and range-fetch
+        // the rest as the player reads (seek = fetch that range first). Only when that is
+        // impossible do we fall back to fetching the whole piece before playback.
+        if (!havenCache.exists(ctx.piece.pieceCid)) {
+            tryProgressiveStreaming(ctx, contentKey)?.let { preparation ->
+                _states.update { it - request.recordKey }
+                return preparation
+            }
+        }
         ensurePieceCachedStage(ctx)
         val preparation = runCatching {
             val carFile = havenCache.file(ctx.piece).getOrThrow()
@@ -280,6 +295,56 @@ class MediaStager @Inject constructor(
             scope.launch { runCatching { stage(request) } }
         }
         return preparation
+    }
+
+    /**
+     * Attempts true streaming for a not-yet-cached piece. Returns null (caller falls back
+     * to the whole-piece fetch) when the piece has no direct endpoint, the head bytes
+     * cannot be fetched, or the blob is not a seekable Scheme 2 FEE blob. On success the
+     * background prefetch walks the piece in order while [FeeDataSource] /
+     * [RangeSourceDataSource] range-fetch whatever the player reads next — playback starts
+     * after the first chunks, not the full download. No background [stage] is launched:
+     * it would download the same piece a second time through foc-cache while it plays.
+     */
+    private suspend fun tryProgressiveStreaming(
+        ctx: StageContext,
+        contentKey: ByteArray?,
+    ): StreamingPreparation? {
+        val handle = runCatching { havenCache.openProgressive(ctx.piece) }.getOrNull() ?: return null
+        publish(ctx.recordKey, StageState.Working(StageStep.FETCHING, totalBytes = ctx.totalBytes))
+        handle.piece.startPrefetch(scope)
+        val source = ProgressiveCarFeeRangeSource(handle.piece)
+        return try {
+            if (ctx.media.isEncrypted) {
+                val key = contentKey ?: throw IllegalStateException("encrypted piece without a key")
+                val env = dev.ic.kotlin.crypto.fee.Fee.parseEnvelope(
+                    source.readAt(0, minOf(source.size(), STREAM_ENVELOPE_READ_BYTES)),
+                )
+                val plaintextLength = env.plaintextLength?.toLong()
+                require(env.alg == dev.ic.kotlin.crypto.fee.Fee.ALG_STREAM && plaintextLength != null) {
+                    "not a seekable Scheme 2 blob"
+                }
+                StreamingPreparation.FeeStream(
+                    source = source,
+                    key = key.copyOf(),
+                    keyIsKek = env.tag == FEE_TAG_ENCRYPT,
+                    plaintextLength = plaintextLength,
+                )
+            } else {
+                StreamingPreparation.PlainStream(source = source, lengthBytes = source.size().toLong())
+            }
+        } catch (e: CancellationException) {
+            runCatching { source.close() }
+            throw e
+        } catch (e: Exception) {
+            Timber.tag(TAG).i(
+                "progressive streaming unavailable for %s, fetching whole piece instead: %s",
+                ctx.recordKey,
+                e.message,
+            )
+            runCatching { source.close() }
+            null
+        }
     }
 
     /** Drops the remembered file for [recordKey]; used when its download is removed. */

@@ -9,6 +9,8 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import dev.ic.kotlin.crypto.fee.Fee
 import dev.ic.kotlin.crypto.fee.FeeRangeSource
+import haven.mobile.core.cache.ProgressivePieceFile
+import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -22,7 +24,7 @@ import java.io.RandomAccessFile
  * costs O(frames), not O(file size). A non-CAR file is treated as the blob itself, matching
  * the passthrough in the staged path.
  */
-class CarFeeRangeSource(file: File) : FeeRangeSource {
+class CarFeeRangeSource(file: File) : FeeRangeSource, java.io.Closeable {
     private val raf = RandomAccessFile(file, "r")
     private val extents: List<Extent>
     val logicalSize: Long
@@ -62,7 +64,7 @@ class CarFeeRangeSource(file: File) : FeeRangeSource {
         return out
     }
 
-    fun close() = synchronized(raf) { runCatching { raf.close() } }
+    override fun close() = synchronized(raf) { runCatching { raf.close() } }
 
     private fun index(raf: RandomAccessFile): List<Extent> {
         val fileLen = raf.length()
@@ -183,7 +185,7 @@ class CarFeeRangeSource(file: File) : FeeRangeSource {
  */
 @OptIn(UnstableApi::class)
 class FeeDataSource(
-    private val source: CarFeeRangeSource,
+    private val source: FeeRangeSource,
     private val key: ByteArray,
     private val keyIsKek: Boolean,
     private val plaintextLength: Long,
@@ -265,7 +267,7 @@ class FeeDataSource(
         uri = null
         cachedChunk = null
         cachedChunkStart = -1
-        source.close()
+        (source as? java.io.Closeable)?.close()
         key.fill(0)
         if (opened) {
             opened = false
@@ -275,5 +277,260 @@ class FeeDataSource(
 
     private companion object {
         const val ENVELOPE_READ_BYTES = 1024 * 1024
+    }
+}
+
+/**
+ * [FeeRangeSource] over a piece that is still downloading — true streaming.
+ *
+ * The CAR frame index is built lazily, in file order, only as far as the player has read:
+ * indexing a frame waits for (or range-fetches) just that frame's header bytes, and a read
+ * waits only for the extents it overlaps. [size] does not scan the file either: once the
+ * FEE envelope at the head of the blob is parsed, the blob length is exactly
+ * `envelope + plaintext + 16 bytes of GCM tag per chunk`.
+ *
+ * A non-CAR payload is the blob itself, as in [CarFeeRangeSource].
+ */
+class ProgressiveCarFeeRangeSource(
+    private val piece: ProgressivePieceFile,
+) : FeeRangeSource, Closeable {
+
+    private data class Extent(val logicalStart: Long, val fileStart: Long, val length: Long)
+
+    private val lock = Any()
+    private var headerChecked = false
+    private var rawFile = false
+    private var nextFilePos = 0L
+    private var indexedLogical = 0L
+    private val extents = mutableListOf<Extent>()
+    private var cachedSize: Int? = null
+
+    override fun size(): Int = synchronized(lock) {
+        cachedSize?.let { return it }
+        ensureHeaderLocked()
+        if (rawFile) {
+            val total = piece.awaitTotalBytes()
+            if (total > Int.MAX_VALUE) throw IOException("FEE blob exceeds 2 GiB range-decryption budget ($total bytes)")
+            return total.toInt().also { cachedSize = it }
+        }
+        // Index until we hold an envelope-sized prefix, then derive the exact blob size.
+        // A blob smaller than the probe simply indexes to EOF.
+        ensureIndexedLocked(ENVELOPE_READ_BYTES.toLong(), allowEof = true)
+        val available = indexedLogical
+        if (available == 0L) throw IOException("CAR piece contains no raw blocks")
+        val prefix = readAtLocked(0, minOf(available, ENVELOPE_READ_BYTES.toLong()).toInt())
+        val env = try {
+            Fee.parseEnvelope(prefix)
+        } catch (e: Exception) {
+            throw IOException("Invalid FEE envelope", e)
+        }
+        val plaintext = env.plaintextLength?.toLong()
+            ?: throw IOException("FEE envelope declares no plaintext length; not progressively playable")
+        val chunkCount = (plaintext + env.chunkSize - 1) / env.chunkSize
+        val blobSize = env.envelopeLength + plaintext + TAG_BYTES * chunkCount
+        if (blobSize > Int.MAX_VALUE) throw IOException("FEE blob exceeds 2 GiB range-decryption budget ($blobSize bytes)")
+        blobSize.toInt().also { cachedSize = it }
+    }
+
+    override fun readAt(offset: Int, length: Int): ByteArray = synchronized(lock) {
+        if (offset < 0 || length < 0) throw IllegalStateException("Negative read at $offset/$length")
+        if (length == 0) return ByteArray(0)
+        ensureHeaderLocked()
+        if (rawFile) return piece.readAt(offset.toLong(), length)
+        ensureIndexedLocked(offset.toLong() + length)
+        readAtLocked(offset, length)
+    }
+
+    private fun readAtLocked(offset: Int, length: Int): ByteArray {
+        val out = ByteArray(length)
+        var done = 0
+        while (done < length) {
+            val logical = offset.toLong() + done
+            val extent = extents.firstOrNull { logical >= it.logicalStart && logical < it.logicalStart + it.length }
+                ?: throw IllegalStateException("No CAR extent at logical offset $logical")
+            val within = (logical - extent.logicalStart).toInt()
+            val take = minOf(extent.length - within, (length - done).toLong()).toInt()
+            val bytes = piece.readAt(extent.fileStart + within, take)
+            System.arraycopy(bytes, 0, out, done, take)
+            done += take
+        }
+        return out
+    }
+
+    /** Parses the CAR header (once) to learn where frame 0 starts. */
+    private fun ensureHeaderLocked() {
+        if (headerChecked) return
+        headerChecked = true
+        val head = piece.readAt(0, HEADER_PROBE_BYTES)
+        val headerLen = readVarint(head, 0) ?: run { rawFile = true; return }
+        val headerStart = varintEnd(head, 0)
+        if (headerLen.value <= 0 || headerLen.value > 4096 || headerStart + headerLen.value > head.size) {
+            rawFile = true
+            return
+        }
+        val header = head.copyOfRange(headerStart, headerStart + headerLen.value.toInt())
+        if (!containsVersion1(header)) {
+            rawFile = true
+            return
+        }
+        nextFilePos = headerStart + headerLen.value
+    }
+
+    /** Indexes CAR frames until [logicalEnd] is covered or the downloaded file ends. */
+    private fun ensureIndexedLocked(logicalEnd: Long, allowEof: Boolean = false) {
+        while (indexedLogical < logicalEnd) {
+            val total = piece.totalBytes
+            if (total != null && nextFilePos >= total) {
+                if (allowEof) return
+                throw IllegalStateException("CAR indexing reached end of file at $nextFilePos needing logical $logicalEnd")
+            }
+            val frameStart = nextFilePos
+            val frameLen = readVarintAt(frameStart)
+                ?: throw IOException("Truncated CAR frame length at $frameStart")
+            val cidStart = frameStart + frameLen.first
+            val (codec, cidLen) = parseCidAt(cidStart)
+                ?: throw IOException("Truncated CAR CID at $cidStart")
+            val payloadStart = cidStart + cidLen
+            val payloadLen = frameLen.second - cidLen
+            if (payloadLen < 0) throw IOException("Truncated CAR block at $payloadStart")
+            when (codec) {
+                RAW_CODEC -> {
+                    extents += Extent(indexedLogical, payloadStart, payloadLen)
+                    indexedLogical += payloadLen
+                }
+                DAG_PB_CODEC -> Unit
+                else -> throw IOException("Unsupported CAR block codec 0x${codec.toString(16)}")
+            }
+            nextFilePos = payloadStart + payloadLen
+        }
+    }
+
+    /** Returns (bytes consumed, value). Reads at most 10 bytes, clamped to the known total. */
+    private fun readVarintAt(pos: Long): Pair<Int, Long>? {
+        val total = piece.totalBytes
+        val want = if (total == null) 10 else minOf(10L, total - pos).toInt()
+        if (want <= 0) return null
+        val data = piece.readAt(pos, want)
+        var value = 0L
+        var shift = 0
+        for (i in data.indices) {
+            val b = data[i].toInt() and 0xFF
+            value = value or ((b and 0x7F).toLong() shl shift)
+            if (b and 0x80 == 0) return (i + 1) to value
+            shift += 7
+        }
+        return null
+    }
+
+    /** Returns (codec, total CID length) for the CIDv1 starting at [pos]. */
+    private fun parseCidAt(pos: Long): Pair<Long, Long>? {
+        var cursor = pos
+        val version = readVarintAt(cursor) ?: return null
+        if (version.second != 1L) return null
+        cursor += version.first
+        val codec = readVarintAt(cursor) ?: return null
+        cursor += codec.first
+        val mhCode = readVarintAt(cursor) ?: return null
+        cursor += mhCode.first
+        val digestLen = readVarintAt(cursor) ?: return null
+        if (digestLen.second <= 0 || digestLen.second > 128) return null
+        cursor += digestLen.first + digestLen.second
+        return codec.second to (cursor - pos)
+    }
+
+    private fun readVarint(data: ByteArray, offset: Int): Varint? {
+        var value = 0L
+        var shift = 0
+        var pos = offset
+        while (pos < data.size && pos - offset < 10) {
+            val b = data[pos].toInt() and 0xFF
+            value = value or ((b and 0x7F).toLong() shl shift)
+            pos++
+            if (b and 0x80 == 0) return Varint(value, pos)
+            shift += 7
+        }
+        return null
+    }
+
+    private fun varintEnd(data: ByteArray, offset: Int): Int = readVarint(data, offset)?.next ?: offset
+
+    private fun containsVersion1(header: ByteArray): Boolean {
+        val pattern = byteArrayOf(0x67) + "version".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x01)
+        if (header.size < pattern.size) return false
+        outer@ for (start in 0..header.size - pattern.size) {
+            for (i in pattern.indices) if (header[start + i] != pattern[i]) continue@outer
+            return true
+        }
+        return false
+    }
+
+    private data class Varint(val value: Long, val next: Int)
+
+    override fun close() = piece.close()
+
+    private companion object {
+        const val RAW_CODEC = 0x55L
+        const val DAG_PB_CODEC = 0x70L
+        const val TAG_BYTES = 16L
+        const val ENVELOPE_READ_BYTES = 1024 * 1024
+        const val HEADER_PROBE_BYTES = 4096
+    }
+}
+
+/**
+ * Plain (unencrypted) playback over any [FeeRangeSource]: position is a byte offset,
+ * reads are served by the source — which, for a progressive source, range-fetches on
+ * demand. Used for clear pieces so they stream exactly like gated ones.
+ */
+@OptIn(UnstableApi::class)
+class RangeSourceDataSource(
+    private val source: FeeRangeSource,
+    private val lengthBytes: Long,
+) : BaseDataSource(/* isNetwork = */ false) {
+
+    private var uri: Uri? = null
+    private var position = 0L
+    private var remaining = 0L
+    private var opened = false
+
+    override fun open(dataSpec: DataSpec): Long {
+        transferInitializing(dataSpec)
+        uri = dataSpec.uri
+        position = dataSpec.position
+        remaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+            minOf(dataSpec.length, (lengthBytes - position).coerceAtLeast(0))
+        } else {
+            (lengthBytes - position).coerceAtLeast(0)
+        }
+        opened = true
+        transferStarted(dataSpec)
+        return remaining
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (remaining <= 0) return C.RESULT_END_OF_INPUT
+        val want = minOf(length.toLong(), remaining).toInt()
+        val bytes = try {
+            source.readAt(position.toInt(), want)
+        } catch (e: Exception) {
+            throw IOException("Range read failed at $position", e)
+        }
+        System.arraycopy(bytes, 0, buffer, offset, bytes.size)
+        position += bytes.size
+        remaining -= bytes.size
+        bytesTransferred(bytes.size)
+        return bytes.size
+    }
+
+    override fun getUri(): Uri? = uri
+
+    override fun close() {
+        uri = null
+        (source as? Closeable)?.close()
+        if (opened) {
+            opened = false
+            transferEnded()
+        }
     }
 }

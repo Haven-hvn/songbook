@@ -34,6 +34,15 @@ interface HavenCache {
     suspend fun isAvailable(ref: PieceRef): Boolean
     suspend fun exists(pieceCid: String): Boolean
     suspend fun fetch(ref: PieceRef): Result<Unit>
+
+    /**
+     * Opens [ref] for true streaming: a file whose bytes arrive by HTTP range while the
+     * player reads them (see [ProgressivePieceFile]). Returns null when the piece is
+     * already cached whole, or when it has no directly addressable endpoint (only
+     * foc-cache's on-chain provider discovery could find one) — callers then use the
+     * whole-piece [fetch]/[file] path. Never blocks on the full download.
+     */
+    suspend fun openProgressive(ref: PieceRef): ProgressivePieceHandle? = null
     suspend fun remove(pieceCid: String)
     suspend fun space(): CacheSpace
     suspend fun clearFor(walletAddress: String)

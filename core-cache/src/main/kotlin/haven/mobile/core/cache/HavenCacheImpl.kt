@@ -163,6 +163,22 @@ class HavenCacheImpl @Inject constructor(
         runCatching { requireFocCache().exists(pieceCid) }.getOrDefault(false)
     }
 
+    override suspend fun openProgressive(ref: PieceRef): ProgressivePieceHandle? =
+        withContext(Dispatchers.IO) {
+            if (runCatching { requireFocCache().exists(ref.pieceCid) }.getOrDefault(false)) {
+                return@withContext null
+            }
+            val urls = ProgressiveEndpoints.urlsFor(ref)
+            if (urls.isEmpty()) return@withContext null
+            val wallet = walletSession.address.value?.lowercase() ?: return@withContext null
+            val dir = File(File(context.cacheDir, "streaming"), wallet).apply { mkdirs() }
+            // A leftover .part from an earlier session has no interval map, so it cannot
+            // be trusted as partially valid; start it over.
+            val part = File(dir, "${ref.pieceCid}.part").apply { if (exists()) delete() }
+            val piece = ProgressivePieceFile(part, HttpRangeTransport(urls))
+            ProgressivePieceHandle(piece, part)
+        }
+
     override suspend fun fetch(ref: PieceRef): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching { requireFocCache().fetch(ref) }
             .map { }
