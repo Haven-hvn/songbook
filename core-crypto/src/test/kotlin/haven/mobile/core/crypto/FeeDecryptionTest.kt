@@ -26,7 +26,7 @@ class FeeDecryptionTest {
         val plaintext = ByteArray(10_000) { (it % 251).toByte() }
         val blob = buildFeeScheme2Blob(kek = kek, cek = cek, plaintext = plaintext, chunkSize = 4096)
 
-        assertTrue("Expected Fee.isFeeBlob to recognize test blob", Fee.isFeeBlob(blob))
+        assertTrue(Fee.isFeeBlob(blob), "Expected Fee.isFeeBlob to recognize test blob")
 
         val decrypted = cipher.decrypt(kek, blob, aad = null).getOrThrow()
         assertArrayEquals(plaintext, decrypted)
