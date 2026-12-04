@@ -64,7 +64,9 @@ class CarFeeRangeSource(file: File) : FeeRangeSource, java.io.Closeable {
         return out
     }
 
-    override fun close() = synchronized(raf) { runCatching { raf.close() } }
+    override fun close() {
+        synchronized(raf) { runCatching { raf.close() } }
+    }
 
     private fun index(raf: RandomAccessFile): List<Extent> {
         val fileLen = raf.length()

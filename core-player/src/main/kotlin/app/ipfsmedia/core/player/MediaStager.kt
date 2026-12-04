@@ -274,9 +274,10 @@ class MediaStager @Inject constructor(
                 require(env.alg == dev.ic.kotlin.crypto.fee.Fee.ALG_STREAM && plaintextLength != null) {
                     "not a seekable Scheme 2 blob"
                 }
+                val key = contentKey ?: throw IllegalStateException("encrypted piece without a key")
                 StreamingPreparation.FeeStream(
                     source = source,
-                    key = contentKey.copyOf(),
+                    key = key.copyOf(),
                     // Tag 96 wraps the CEK with the KEK; tag 16 uses the key directly as CEK.
                     keyIsKek = env.tag == FEE_TAG_ENCRYPT,
                     plaintextLength = plaintextLength,
