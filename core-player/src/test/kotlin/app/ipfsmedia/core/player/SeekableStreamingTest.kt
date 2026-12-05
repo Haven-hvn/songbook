@@ -81,6 +81,45 @@ class SeekableStreamingTest {
     }
 
     @Test
+    fun `fast CAR index expands a multi-level UnixFS tree`() {
+        val blob = buildBlob()
+        // Importers cap links per node, so large files get intermediate
+        // dag-pb nodes between the leaves and the root (Helia width 1024,
+        // grouped by 3 here to force the shape at test size).
+        val car = writeCarWithIntermediateRoot(blob, leafSize = 997, group = 3)
+        val piece = InMemoryPiece(car)
+
+        val extents = CarFastIndex.tryIndex({ o, l -> piece.readAt(o, l) }, car.size.toLong())
+
+        requireNotNull(extents) { "fast index should expand intermediate dag-pb nodes" }
+        assertEquals(blob.size.toLong(), extents.sumOf { it.length })
+        val source = ProgressiveCarFeeRangeSource(InMemoryPiece(car))
+        assertArrayEquals(
+            blob.copyOfRange(blob.size - 500, blob.size),
+            source.readAt((blob.size - 500).toLong(), 500),
+        )
+        source.close()
+    }
+
+    @Test
+    fun `fast CAR index handles a leading UnixFS root`() {
+        val blob = buildBlob()
+        val car = writeCarRootFirst(blob, leafSize = 997)
+        val extents = CarFastIndex.tryIndex(
+            { o, l -> InMemoryPiece(car).readAt(o, l) },
+            car.size.toLong(),
+        )
+        requireNotNull(extents) { "fast index should handle a root-first CAR" }
+        assertEquals(blob.size.toLong(), extents.sumOf { it.length })
+        val source = ProgressiveCarFeeRangeSource(InMemoryPiece(car))
+        assertArrayEquals(
+            blob.copyOfRange(blob.size - 500, blob.size),
+            source.readAt((blob.size - 500).toLong(), 500),
+        )
+        source.close()
+    }
+
+    @Test
     fun `fast index falls back for a CAR whose root is not trailing`() {
         val blob = buildBlob()
         // Dag-pb sits between leaves (the old test shape): no trailing root to derive from.
@@ -184,6 +223,61 @@ class SeekableStreamingTest {
         writeCarHeader(out)
         for (leaf in leaves) writeFrame(out, RAW_CODEC, leaf)
         writeFrame(out, DAG_PB_CODEC, root.toByteArray())
+        return out.toByteArray()
+    }
+
+    private fun dagPbNode(links: List<Pair<ByteArray, Long>>): ByteArray {
+        val node = ByteArrayOutputStream()
+        writeProtoBytes(node, 1, byteArrayOf(0x08, 0x02))
+        for ((hash, tsize) in links) {
+            val link = ByteArrayOutputStream()
+            writeProtoBytes(link, 1, hash)
+            writeProtoVarintField(link, 3, tsize)
+            writeProtoBytes(node, 2, link.toByteArray())
+        }
+        return node.toByteArray()
+    }
+
+    /** Leaves, then intermediate dag-pb nodes grouping them, then the root. */
+    private fun writeCarWithIntermediateRoot(blob: ByteArray, leafSize: Int, group: Int): ByteArray {
+        val leaves = mutableListOf<ByteArray>()
+        var pos = 0
+        while (pos < blob.size) {
+            val end = minOf(pos + leafSize, blob.size)
+            leaves += blob.copyOfRange(pos, end)
+            pos = end
+        }
+        val intermediates = leaves.chunked(group).map { chunk ->
+            dagPbNode(chunk.map { multihash(it) to it.size.toLong() })
+        }
+        val root = dagPbNode(
+            intermediates.mapIndexed { i, node ->
+                val chunk = leaves.chunked(group)[i]
+                multihash(node) to chunk.sumOf { it.size }.toLong()
+            },
+        )
+        val out = ByteArrayOutputStream()
+        writeCarHeader(out)
+        for (leaf in leaves) writeFrame(out, RAW_CODEC, leaf)
+        for (node in intermediates) writeFrame(out, DAG_PB_CODEC, node)
+        writeFrame(out, DAG_PB_CODEC, root)
+        return out.toByteArray()
+    }
+
+    /** Root frame first, then every leaf (Kubo-style CAR order). */
+    private fun writeCarRootFirst(blob: ByteArray, leafSize: Int): ByteArray {
+        val leaves = mutableListOf<ByteArray>()
+        var pos = 0
+        while (pos < blob.size) {
+            val end = minOf(pos + leafSize, blob.size)
+            leaves += blob.copyOfRange(pos, end)
+            pos = end
+        }
+        val root = dagPbNode(leaves.map { multihash(it) to it.size.toLong() })
+        val out = ByteArrayOutputStream()
+        writeCarHeader(out)
+        writeFrame(out, DAG_PB_CODEC, root)
+        for (leaf in leaves) writeFrame(out, RAW_CODEC, leaf)
         return out.toByteArray()
     }
 

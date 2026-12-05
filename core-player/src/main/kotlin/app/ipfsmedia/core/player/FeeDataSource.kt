@@ -112,22 +112,33 @@ private fun parseDagPbLinksWithSizes(node: ByteArray): List<DagPbLink>? {
 }
 
 /**
- * O(1)-read CARv1 index: derives every raw-leaf extent from the 4 KiB head plus a single
- * tail read, without scanning frame headers in between.
+ * O(1)-read CARv1 index: derives every raw-leaf extent from the 4 KiB head plus a
+ * tail read, without scanning frame headers in between. This is what makes
+ * playback independent of who uploaded the piece and how their tool chunked
+ * it: any container (trailing or leading `moov`, audio, anything) can be
+ * range-decrypted at any offset once the CAR leaves are indexed.
  *
- * Fast paths, both fully validated before use (any mismatch returns null and the caller
- * falls back to sequential frame indexing, so non-standard CARs stay correct):
- *  - single-block piece: the head alone shows one raw frame filling the rest of the file;
- *  - multi-block UnixFS piece: the trailing frame is the flat dag-pb root. Its links name
- *    every raw leaf in order with its size, so leaf file offsets are arithmetic from the
- *    first frame's position and CID length — checked by landing exactly on the root frame
- *    and by matching the first leaf's multihash against the first link.
+ * Fast paths, all fully validated before use (any mismatch returns null and
+ * the caller falls back to sequential frame indexing, so non-standard CARs
+ * stay correct):
+ *  - single-block piece: the head alone shows one raw frame filling the file;
+ *  - multi-block UnixFS piece, root trailing (the filecoin-pin/Helia shape)
+ *    or leading (Kubo shape): the dag-pb root's links name the leaves in
+ *    order, directly (flat root, up to the importer's link width) or through
+ *    intermediate dag-pb nodes (multi-level tree for larger files, whose
+ *    frames sit next to the root and are picked up by the same tail scan).
+ *    Leaf file offsets are arithmetic from the first leaf frame's position
+ *    and CID length — checked by landing exactly on the first non-leaf frame
+ *    after the leaves and by matching the first leaf's multihash.
  */
 internal object CarFastIndex {
     const val RAW_CODEC = 0x55L
     const val DAG_PB_CODEC = 0x70L
-    private const val TAIL_WINDOW_BYTES = 1024 * 1024
+    private const val MAX_TAIL_WINDOW_BYTES = 32 * 1024 * 1024
     private const val HEAD_BYTES = 4096
+    private const val MAX_TREE_DEPTH = 8
+
+    private class DagPbFrame(val frameStart: Long, val frameEnd: Long, val payload: ByteArray)
 
     fun tryIndex(readAt: (Long, Int) -> ByteArray, total: Long): List<CarExtent>? {
         if (total <= 0) return null
@@ -139,7 +150,7 @@ internal object CarFastIndex {
         val firstFramePos = headerStart + headerLen
         if (firstFramePos >= total) return null
 
-        val firstHead = readAt(firstFramePos, minOf(128L, total - firstFramePos).toInt())
+        val firstHead = readAt(firstFramePos, minOf(256L, total - firstFramePos).toInt())
         val (firstFrameLen, firstCidStart) = readVarintBytes(firstHead, 0) ?: return null
         val firstCid = parseCidBytes(firstHead, firstCidStart) ?: return null
         val firstPayloadStart = firstFramePos + firstCidStart + firstCid.length
@@ -148,51 +159,140 @@ internal object CarFastIndex {
         if (firstCid.codec == RAW_CODEC && firstPayloadStart + firstPayloadLen == total) {
             return listOf(CarExtent(0, firstPayloadStart, firstPayloadLen))
         }
-        if (firstCid.codec != RAW_CODEC) return null
 
-        // Multi-block: search the tail window (in memory) for the trailing dag-pb root frame.
-        val window = minOf(total - firstFramePos, TAIL_WINDOW_BYTES.toLong())
-        val tailStart = total - window
-        val tail = readAt(tailStart, window.toInt())
-        for (i in tail.indices) {
-            val (frameLen, cidStartRel) = readVarintBytes(tail, i) ?: continue
-            val cid = parseCidBytes(tail, cidStartRel) ?: continue
-            if (cid.codec != DAG_PB_CODEC) continue
-            val payloadStartAbs = tailStart + cidStartRel + cid.length
-            val payloadLen = frameLen - cid.length
-            if (payloadLen <= 0 || payloadStartAbs + payloadLen != total) continue
-            val payload = tail.copyOfRange(
-                (payloadStartAbs - tailStart).toInt(),
-                (payloadStartAbs - tailStart + payloadLen).toInt(),
-            )
-            val links = parseDagPbLinksWithSizes(payload) ?: continue
-            if (links.size < 2) continue
-            if (links.any { (it.tsize ?: 0) <= 0 }) continue
-            val sizes = links.map { it.tsize!! }
-            val linkCodecsOk = links.all { link ->
-                val parsed = parseCidBytes(link.hash, 0)
-                parsed == null || parsed.length != link.hash.size || parsed.codec == RAW_CODEC
+        // Collect every dag-pb frame in the tail window, keyed by the
+        // multihash links use to name it, widening the window until the
+        // tree resolves or the cap is hit. Intermediate UnixFS nodes sit
+        // beside the root, so one tail scan normally picks up the whole
+        // tree; the leaves themselves are never read here.
+        var window = minOf(total - firstFramePos, 1024 * 1024L)
+        while (true) {
+            val tailStart = total - window
+            val tail = readAt(tailStart, window.toInt())
+            val dagPbFrames = mutableListOf<DagPbFrame>()
+            val nodesByHash = HashMap<String, ByteArray>()
+            for (i in tail.indices) {
+                val (frameLen, cidStartRel) = readVarintBytes(tail, i) ?: continue
+                val cid = parseCidBytes(tail, cidStartRel) ?: continue
+                if (cid.codec != DAG_PB_CODEC) continue
+                val payloadStartAbs = tailStart + cidStartRel + cid.length
+                val payloadLen = frameLen - cid.length
+                if (payloadLen <= 0 || payloadStartAbs + payloadLen > total) continue
+                val payload = tail.copyOfRange(
+                    (payloadStartAbs - tailStart).toInt(),
+                    (payloadStartAbs - tailStart + payloadLen).toInt(),
+                )
+                dagPbFrames += DagPbFrame(
+                    tailStart + i,
+                    tailStart + i + (cidStartRel - i) + frameLen,
+                    payload,
+                )
+                nodesByHash[multihashOf(payload).toHex()] = payload
             }
-            if (!linkCodecsOk) continue
-            val extents = mutableListOf<CarExtent>()
-            var logical = 0L
-            var pos = firstFramePos
-            for (size in sizes) {
-                val payloadAt = pos + varintLength(firstCid.length + size) + firstCid.length
-                extents += CarExtent(logical, payloadAt, size)
-                logical += size
-                pos = payloadAt + size
+
+            // Candidate roots: a trailing dag-pb frame, or the first frame
+            // itself when the writer put the root first.
+            val candidates = mutableListOf<Pair<ByteArray, Long>>() // payload to leavesStart
+            for (frame in dagPbFrames) {
+                if (frame.frameEnd == total && firstCid.codec == RAW_CODEC) {
+                    candidates += frame.payload to firstFramePos
+                }
             }
-            if (pos != tailStart + i) continue
-            // The first leaf's multihash must match the first root link.
-            val firstLink = links.first()
-            val firstLinkMh = parseCidBytes(firstLink.hash, 0)
-                ?.takeIf { it.length == firstLink.hash.size }?.multihash ?: firstLink.hash
-            if (!firstLinkMh.contentEquals(firstCid.multihash)) continue
-            return extents
+            if (firstCid.codec == DAG_PB_CODEC && firstPayloadLen <= total - firstPayloadStart) {
+                val rootPayload = readAt(firstPayloadStart, firstPayloadLen.toInt())
+                candidates += rootPayload to (firstPayloadStart + firstPayloadLen)
+            }
+
+            var missingNode = false
+            for ((rootPayload, leavesStart) in candidates) {
+                val sizes = expandLeaves(rootPayload, nodesByHash, depth = 0) { missingNode = true }
+                    ?: continue
+                if (sizes.size < 2) continue
+                // The first leaf frame must be where the leaves are said to
+                // start, and its multihash must match the tree's first link.
+                val leafHead = readAt(leavesStart, minOf(256L, total - leavesStart).toInt())
+                val (_, leafCidStart) = readVarintBytes(leafHead, 0) ?: continue
+                val leafCid = parseCidBytes(leafHead, leafCidStart) ?: continue
+                if (leafCid.codec != RAW_CODEC) continue
+                val firstLeafHash = firstLeafHash(rootPayload, nodesByHash) ?: continue
+                if (!firstLeafHash.contentEquals(leafCid.multihash)) continue
+                val extents = mutableListOf<CarExtent>()
+                var logical = 0L
+                var pos = leavesStart
+                for (size in sizes) {
+                    val payloadAt = pos + varintLength(leafCid.length + size) + leafCid.length
+                    extents += CarExtent(logical, payloadAt, size)
+                    logical += size
+                    pos = payloadAt + size
+                }
+                // Leaves must end exactly at the next non-leaf frame (an
+                // intermediate/root frame) or at EOF for a leading root
+                // whose tree frames all precede the leaves.
+                val nextFrame = dagPbFrames.map { it.frameStart }.filter { it >= pos }.minOrNull()
+                val leadingRootEnd = firstPayloadStart + firstPayloadLen
+                if (pos != total && pos != nextFrame && !(pos > leadingRootEnd && firstCid.codec == DAG_PB_CODEC && pos <= total)) {
+                    continue
+                }
+                if (pos > total) continue
+                return extents
+            }
+            if (!missingNode || window >= minOf(total - firstFramePos, MAX_TAIL_WINDOW_BYTES.toLong())) {
+                return null
+            }
+            window = minOf(window * 4, total - firstFramePos, MAX_TAIL_WINDOW_BYTES.toLong())
+        }
+    }
+
+    /** Leaf sizes in order, expanding intermediate dag-pb nodes by multihash. */
+    private fun expandLeaves(
+        node: ByteArray,
+        nodesByHash: Map<String, ByteArray>,
+        depth: Int,
+        onMissingNode: () -> Unit,
+    ): List<Long>? {
+        if (depth > MAX_TREE_DEPTH) return null
+        val links = parseDagPbLinksWithSizes(node) ?: return null
+        if (links.isEmpty()) return null
+        val out = mutableListOf<Long>()
+        for (link in links) {
+            val tsize = link.tsize ?: return null
+            if (tsize <= 0) return null
+            val child = nodesByHash[link.hash.toHex()]
+            if (child != null && !child.contentEquals(node)) {
+                out += expandLeaves(child, nodesByHash, depth + 1, onMissingNode) ?: return null
+            } else if (child == null && couldBeInternalNode(link)) {
+                // A link whose Tsize spans far more than one leaf may be an
+                // intermediate node outside the scanned window: let the
+                // caller widen it. Small links are raw leaves.
+                onMissingNode()
+                out += tsize
+            } else {
+                out += tsize
+            }
+        }
+        return out
+    }
+
+    private fun couldBeInternalNode(link: DagPbLink): Boolean = (link.tsize ?: 0) > 4 * 1024 * 1024L
+
+    private fun firstLeafHash(node: ByteArray, nodesByHash: Map<String, ByteArray>): ByteArray? {
+        var current = node
+        repeat(MAX_TREE_DEPTH) {
+            val links = parseDagPbLinksWithSizes(current) ?: return null
+            val first = links.firstOrNull() ?: return null
+            val child = nodesByHash[first.hash.toHex()]
+            if (child == null || child.contentEquals(current)) return first.hash
+            current = child
         }
         return null
     }
+
+    private fun multihashOf(payload: ByteArray): ByteArray {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(payload)
+        return byteArrayOf(0x12, digest.size.toByte()) + digest
+    }
+
+    private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 
     private fun containsVersion1(header: ByteArray): Boolean {
         val pattern = byteArrayOf(0x67) + "version".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x01)
