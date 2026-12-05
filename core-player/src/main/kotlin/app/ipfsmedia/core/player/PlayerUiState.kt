@@ -51,6 +51,9 @@ data class PlayerUiState(
     /** Whether the main button offers Pause: playing, or on its way to playing. */
     val showsPause: Boolean get() = blocked == null && playWhenReady && (isPlaying || isBuffering)
 
+    /** Buffering with intent to play and nothing on screen yet: show a spinner, not a Play icon. */
+    val showsBuffering: Boolean get() = blocked == null && playWhenReady && isBuffering && !isPlaying
+
     /** The stage to show beside the current row: only while it is the reason nothing is heard. */
     val waitingOn: StageState.Working? get() = (stage as? StageState.Working)?.takeIf { !isPlaying }
 }

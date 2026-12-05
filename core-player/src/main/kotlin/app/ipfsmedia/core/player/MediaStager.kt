@@ -217,18 +217,87 @@ class MediaStager @Inject constructor(
     /** How one record should be opened by the player: a staged file, or a seekable FEE stream. */
     sealed interface StreamingPreparation {
         data class PlayFile(val file: File) : StreamingPreparation
-        class FeeStream(
-            val source: dev.ic.kotlin.crypto.fee.FeeRangeSource,
-            val key: ByteArray,
-            val keyIsKek: Boolean,
-            val plaintextLength: Long,
-        ) : StreamingPreparation
 
-        /** Clear (unencrypted) media served straight from a range source, progressively when downloading. */
-        class PlainStream(
-            val source: dev.ic.kotlin.crypto.fee.FeeRangeSource,
-            val lengthBytes: Long,
-        ) : StreamingPreparation
+        /** Gated media decrypted chunk-by-chunk from a shared [StreamingSession]. */
+        class FeeStream(val session: StreamingSession) : StreamingPreparation
+
+        /** Clear (unencrypted) media served straight from a shared [StreamingSession]. */
+        class PlainStream(val session: StreamingSession) : StreamingPreparation
+    }
+
+    /** Live streaming sessions by record key; closed on [forget]/[forgetAll]. */
+    private val streamingSessions = ConcurrentHashMap<String, StreamingSession>()
+
+    private fun preparationFor(session: StreamingSession, encrypted: Boolean): StreamingPreparation =
+        if (encrypted) StreamingPreparation.FeeStream(session) else StreamingPreparation.PlainStream(session)
+
+    /**
+     * Builds (or reuses) the [StreamingSession] for [ctx] over [source]: parses the FEE
+     * envelope and unwraps the CEK exactly once, registers the session so ExoPlayer's
+     * seek close/open cycles borrow it instead of restarting anything, and hooks verified
+     * completion of the underlying piece to residency updates. Throws (closing [source])
+     * when the blob is not a seekable Scheme 2 stream, so callers can fall back to staging.
+     */
+    private fun sessionPreparation(
+        ctx: StageContext,
+        request: StageRequest,
+        contentKey: ByteArray?,
+        source: dev.ic.kotlin.crypto.fee.FeeRangeSource,
+        pieceSource: haven.mobile.core.cache.PieceByteSource?,
+    ): StreamingPreparation {
+        try {
+            val session = if (ctx.media.isEncrypted) {
+                val key = contentKey ?: throw IllegalStateException("encrypted piece without a key")
+                val env = dev.ic.kotlin.crypto.fee.Fee.readEnvelope(source)
+                val plaintextLength = env.plaintextLengthLong
+                require(env.alg == dev.ic.kotlin.crypto.fee.Fee.ALG_STREAM && plaintextLength != null) {
+                    "not a seekable Scheme 2 blob"
+                }
+                // Tag 96 wraps the CEK with the KEK; tag 16 uses the key directly as CEK.
+                val cek = if (env.tag == FEE_TAG_ENCRYPT) env.unwrapCek(key) else key.copyOf()
+                StreamingSession(
+                    recordKey = ctx.recordKey,
+                    pieceCid = ctx.piece.pieceCid,
+                    source = source,
+                    envelope = env,
+                    cek = cek,
+                    lengthBytes = plaintextLength,
+                    pieceSource = pieceSource,
+                    onVerifiedComplete = { onStreamingPieceVerified(ctx, request) },
+                )
+            } else {
+                StreamingSession(
+                    recordKey = ctx.recordKey,
+                    pieceCid = ctx.piece.pieceCid,
+                    source = source,
+                    envelope = null,
+                    cek = null,
+                    lengthBytes = source.sizeLong(),
+                    pieceSource = pieceSource,
+                    onVerifiedComplete = { onStreamingPieceVerified(ctx, request) },
+                )
+            }
+            val existing = streamingSessions.putIfAbsent(ctx.recordKey, session)
+            if (existing != null) {
+                session.close()
+                return preparationFor(existing, ctx.media.isEncrypted)
+            }
+            return preparationFor(session, ctx.media.isEncrypted)
+        } catch (e: Exception) {
+            runCatching { (source as? java.io.Closeable)?.close() }
+            throw e
+        }
+    }
+
+    /**
+     * The seekable transfer verified and installed the whole piece in the background:
+     * refresh residency live, then materialize chapters/artwork from the cached piece.
+     */
+    private fun onStreamingPieceVerified(ctx: StageContext, request: StageRequest) {
+        scope.launch {
+            runCatching { mediaRepository.noteResidencyChanged(ctx.media.id) }
+            runCatching { stage(request) }
+        }
     }
 
     /**
@@ -236,9 +305,10 @@ class MediaStager @Inject constructor(
      *
      * Progressive means: key acquired and raw piece fetched exactly as in [stage], then the
      * player decrypts only the chunks it reads ([FeeStream]) instead of waiting for a whole
-     * plaintext file. Falls back to [stage] for unencrypted records, Scheme 1 blobs (not
-     * seekable), blobs over the 2 GiB range budget, envelopes without a declared plaintext
-     * length, and any piece whose CAR shape the range source cannot index.
+     * plaintext file. Falls back to [stage] for Scheme 1 blobs (not seekable), envelopes
+     * without a declared plaintext length, and any piece whose CAR shape the range
+     * source cannot index. Repeat opens for one record reuse its [StreamingSession], so
+     * ExoPlayer's seek close/open cycles cost no re-fetch, re-parse, or re-unwrap.
      */
     suspend fun prepareStreaming(request: StageRequest): StreamingPreparation {
         if (request.playbackMode == PlaybackMode.STAGED) {
@@ -246,18 +316,21 @@ class MediaStager @Inject constructor(
         }
         fastPath(request)?.let { return StreamingPreparation.PlayFile(it) }
         val ctx = resolveContext(request)
+        streamingSessions[request.recordKey]
+            ?.takeIf { it.pieceCid == ctx.piece.pieceCid && !it.isClosed }
+            ?.let { return preparationFor(it, ctx.media.isEncrypted) }
         findPlayableArtifact(ctx.piece.pieceCid)?.let { existing ->
             indexAndEmitStage(ctx, existing, newlyFetched = false)
             _states.update { it - request.recordKey }
             return StreamingPreparation.PlayFile(existing)
         }
         val contentKey = if (ctx.media.isEncrypted) ensureKeyStage(ctx) else null
-        // True streaming first: when the piece is not yet cached whole but has a directly
-        // addressable endpoint, start playing from the bytes already down and range-fetch
-        // the rest as the player reads (seek = fetch that range first). Only when that is
-        // impossible do we fall back to fetching the whole piece before playback.
+        // Seekable streaming first: foc's demand-prioritized transfer serves the head,
+        // a trailing container index, and the playhead on demand while the rest of the
+        // piece downloads in the background. Only when that cannot open do we fall back
+        // to fetching the whole piece before playback.
         if (!havenCache.exists(ctx.piece.pieceCid)) {
-            tryFanoutStreaming(ctx, contentKey)?.let { preparation ->
+            trySeekableStreaming(ctx, request, contentKey)?.let { preparation ->
                 _states.update { it - request.recordKey }
                 return preparation
             }
@@ -265,27 +338,7 @@ class MediaStager @Inject constructor(
         ensurePieceCachedStage(ctx)
         val preparation = runCatching {
             val carFile = havenCache.file(ctx.piece).getOrThrow()
-            val source = CarFeeRangeSource(carFile)
-            try {
-                val env = dev.ic.kotlin.crypto.fee.Fee.parseEnvelope(
-                    source.readAt(0, minOf(source.size(), STREAM_ENVELOPE_READ_BYTES)),
-                )
-                val plaintextLength = env.plaintextLength?.toLong()
-                require(env.alg == dev.ic.kotlin.crypto.fee.Fee.ALG_STREAM && plaintextLength != null) {
-                    "not a seekable Scheme 2 blob"
-                }
-                val key = contentKey ?: throw IllegalStateException("encrypted piece without a key")
-                StreamingPreparation.FeeStream(
-                    source = source,
-                    key = key.copyOf(),
-                    // Tag 96 wraps the CEK with the KEK; tag 16 uses the key directly as CEK.
-                    keyIsKek = env.tag == FEE_TAG_ENCRYPT,
-                    plaintextLength = plaintextLength,
-                )
-            } catch (e: Exception) {
-                source.close()
-                throw e
-            }
+            sessionPreparation(ctx, request, contentKey, CarFeeRangeSource(carFile), pieceSource = null)
         }.getOrElse {
             Timber.tag(TAG).i("progressive playback unavailable for %s, staging instead: %s", request.recordKey, it.message)
             return StreamingPreparation.PlayFile(stage(request))
@@ -299,64 +352,30 @@ class MediaStager @Inject constructor(
     }
 
     /**
-     * Attempts streaming playback for a not-yet-cached piece over foc-cache's fanout.
+     * Attempts seekable streaming playback for a not-yet-cached piece: foc-cache's
+     * demand-prioritized multi-provider transfer serves any offset the extractor or
+     * playhead asks for (head, trailing index, seek target) while the rest downloads
+     * in the background and still verifies the whole piece before cache install.
      * Returns null (caller falls back to the whole-piece fetch) when streaming cannot
-     * open, the head bytes cannot be fetched, or the blob is not a seekable Scheme 2
-     * FEE blob. On success foc's multi-provider stream appends the piece in order while
-     * [FeeDataSource] / [RangeSourceDataSource] read the landed prefix — playback starts
-     * after the first chunks, not the full download, and retrieval keeps foc's hedging
-     * and failover instead of a single hand-rolled range endpoint. No background [stage]
-     * is launched: it would download the same piece a second time while it plays.
-     * Closing the returned source closes the piece, which stops the collector.
+     * open or the blob is not a seekable Scheme 2 FEE blob. The returned preparation
+     * borrows the record's [StreamingSession]; DataSource closes never stop the transfer.
      */
-    private suspend fun tryFanoutStreaming(
+    private suspend fun trySeekableStreaming(
         ctx: StageContext,
+        request: StageRequest,
         contentKey: ByteArray?,
     ): StreamingPreparation? {
-        val handle = runCatching { havenCache.openStreamed(ctx.piece) }.getOrNull() ?: return null
+        val piece = runCatching { havenCache.openSeekablePiece(ctx.piece) }.getOrNull() ?: return null
         publish(ctx.recordKey, StageState.Working(StageStep.FETCHING, totalBytes = ctx.totalBytes))
-        val piece = handle.piece
-        scope.launch(Dispatchers.IO) {
-            try {
-                // streamLive, not stream: foc's stream emits only after the piece is
-                // verified and installed, which would gate playback on the full download.
-                havenCache.streamLive(ctx.piece).collect { chunk -> piece.append(chunk) }
-                piece.complete()
-            } catch (e: CancellationException) {
-                piece.fail(java.io.IOException("fanout stream cancelled", e))
-                throw e
-            } catch (e: Exception) {
-                // Includes the IOException append() throws once the player closes the
-                // piece: fail() is a no-op then, and the collection simply ends.
-                piece.fail(e as? java.io.IOException ?: java.io.IOException(e))
-            }
-        }
         val source = ProgressiveCarFeeRangeSource(piece)
         return try {
-            if (ctx.media.isEncrypted) {
-                val key = contentKey ?: throw IllegalStateException("encrypted piece without a key")
-                val env = dev.ic.kotlin.crypto.fee.Fee.parseEnvelope(
-                    source.readAt(0, minOf(source.size(), STREAM_ENVELOPE_READ_BYTES)),
-                )
-                val plaintextLength = env.plaintextLength?.toLong()
-                require(env.alg == dev.ic.kotlin.crypto.fee.Fee.ALG_STREAM && plaintextLength != null) {
-                    "not a seekable Scheme 2 blob"
-                }
-                StreamingPreparation.FeeStream(
-                    source = source,
-                    key = key.copyOf(),
-                    keyIsKek = env.tag == FEE_TAG_ENCRYPT,
-                    plaintextLength = plaintextLength,
-                )
-            } else {
-                StreamingPreparation.PlainStream(source = source, lengthBytes = source.size().toLong())
-            }
+            sessionPreparation(ctx, request, contentKey, source, pieceSource = piece)
         } catch (e: CancellationException) {
             runCatching { source.close() }
             throw e
         } catch (e: Exception) {
             Timber.tag(TAG).i(
-                "fanout streaming unavailable for %s, fetching whole piece instead: %s",
+                "seekable streaming unavailable for %s, fetching whole piece instead: %s",
                 ctx.recordKey,
                 e.message,
             )
@@ -368,6 +387,7 @@ class MediaStager @Inject constructor(
     /** Drops the remembered file for [recordKey]; used when its download is removed. */
     fun forget(recordKey: String) {
         ready.remove(recordKey)
+        streamingSessions.remove(recordKey)?.let { runCatching { it.close() } }
         clearFailure(recordKey)
     }
 
@@ -378,6 +398,8 @@ class MediaStager @Inject constructor(
             tasks.clear()
         }
         ready.clear()
+        streamingSessions.values.forEach { runCatching { it.close() } }
+        streamingSessions.clear()
         consents.clear()
         recentFailures.clear()
         _states.value = emptyMap()
@@ -682,7 +704,6 @@ class MediaStager @Inject constructor(
         const val LIBRARY_WAIT_MS = 15_000L
         const val FAILURE_MEMO_MS = 8_000L
         const val REPORT_EVERY_BYTES = 1L shl 20
-        const val STREAM_ENVELOPE_READ_BYTES = 1024 * 1024
         const val FEE_TAG_ENCRYPT = 96L
     }
 }

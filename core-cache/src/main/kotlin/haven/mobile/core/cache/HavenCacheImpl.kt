@@ -181,6 +181,14 @@ class HavenCacheImpl @Inject constructor(
             StreamedPieceHandle(piece, part)
         }
 
+    override suspend fun openSeekablePiece(ref: PieceRef): PieceByteSource? =
+        withContext(Dispatchers.IO) {
+            if (runCatching { requireFocCache().exists(ref.pieceCid) }.getOrDefault(false)) {
+                return@withContext null
+            }
+            SeekablePieceSource(requireFocCache().openSeekable(ref))
+        }
+
     override suspend fun fetch(ref: PieceRef): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching { requireFocCache().fetch(ref) }
             .map { }

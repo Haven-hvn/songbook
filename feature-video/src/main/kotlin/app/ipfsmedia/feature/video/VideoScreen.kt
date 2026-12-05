@@ -45,9 +45,9 @@ import app.ipfsmedia.feature.discussion.CommentsSection
  *
  * Until it is the thing playing, the page is its hero and its actions. Once it is, the video
  * plays here in the content area with its own controls, and the player bar stays where it is.
- * The whole file is fetched before it plays (`foc-cache` works in whole pieces), so a long
- * video waits on its download the first time; the page says which stage it is at, and offers
- * Download so the wait can happen ahead of time.
+ * Playback streams progressively: the head, any trailing container index, and the playhead
+ * are fetched first while the rest downloads in the background; the page says which stage
+ * it is at, and offers Download so the wait can happen ahead of time.
  */
 @Composable
 fun VideoScreen(recordKey: String, onFullscreen: () -> Unit) {
@@ -127,7 +127,7 @@ fun VideoScreen(recordKey: String, onFullscreen: () -> Unit) {
                         }
                         if (!item.access.isLocked && stage == null && !isCurrent) {
                             Text(
-                                text = "A video is fetched whole before it starts. Download it first if you want it ready.",
+                                text = "Videos start streaming as soon as the first chunks land. Download it first if you want it ready offline.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.textSecondary,
                             )

@@ -52,6 +52,16 @@ interface HavenCache {
      * arriving bytes in a readable file. Never blocks on the full download.
      */
     suspend fun openStreamed(ref: PieceRef): StreamedPieceHandle? = null
+
+    /**
+     * Opens [ref] as a demand-prioritized random-access [PieceByteSource] (foc-cache 0.8.0
+     * `openSeekable`): reads at any offset fetch their blocks first while background
+     * prefetch continues, and the transfer still verifies the whole piece before install.
+     * Returns null when the piece is already cached whole — callers then use the [file]
+     * path. Closing the source detaches this handle; a shared transfer with other
+     * consumers attached continues uninterrupted.
+     */
+    suspend fun openSeekablePiece(ref: PieceRef): PieceByteSource? = null
     suspend fun remove(pieceCid: String)
     suspend fun space(): CacheSpace
     suspend fun clearFor(walletAddress: String)

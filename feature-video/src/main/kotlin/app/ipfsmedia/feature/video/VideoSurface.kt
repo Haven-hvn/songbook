@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -223,7 +224,27 @@ fun VideoPlayerBox(
                     }
                 }
             }
-            if (!state.isPlaying && state.waitingOn == null && state.blocked == null) {
+            if (state.showsBuffering && state.waitingOn == null) {
+                // Buffering with intent to play (e.g. fetching a trailing index or the
+                // next chunk): an active indicator, never a non-responsive Play icon.
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .background(colors.scrim, Radius.md)
+                        .padding(Space.x3)
+                        .semantics { contentDescription = "Buffering" },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(Space.x2),
+                ) {
+                    CircularProgressIndicator(color = colors.textPrimary)
+                    Text(
+                        text = "Buffering…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.textPrimary,
+                    )
+                }
+            }
+            if (!state.isPlaying && !state.showsBuffering && state.waitingOn == null && state.blocked == null) {
                 // A large play button in the middle while paused: an obvious touch target.
                 Surface(
                     onClick = {

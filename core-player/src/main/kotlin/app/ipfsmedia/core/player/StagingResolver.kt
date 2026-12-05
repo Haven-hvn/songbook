@@ -43,6 +43,7 @@ internal class FeeAwareDataSource(
 
     private var inner: DataSource? = null
     private var uri: Uri? = null
+    private var session: StreamingSession? = null
 
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
@@ -68,18 +69,28 @@ internal class FeeAwareDataSource(
                     delegateSpec = dataSpec.withUri(Uri.fromFile(preparation.file))
                 }
                 is MediaStager.StreamingPreparation.FeeStream -> {
+                    // Borrow the shared session: a seek close() must not close its
+                    // source, zero its CEK, or stop the underlying foc transfer.
+                    val borrowed = preparation.session.also { it.acquire() }
+                    session = borrowed
                     delegate = FeeDataSource(
-                        source = preparation.source,
-                        key = preparation.key,
-                        keyIsKek = preparation.keyIsKek,
-                        plaintextLength = preparation.plaintextLength,
+                        source = borrowed.source,
+                        key = ByteArray(0),
+                        keyIsKek = false,
+                        plaintextLength = borrowed.lengthBytes,
+                        preloadedEnvelope = borrowed.envelope,
+                        preloadedCek = borrowed.cek,
+                        ownsSource = false,
                     )
                     delegateSpec = dataSpec
                 }
                 is MediaStager.StreamingPreparation.PlainStream -> {
+                    val borrowed = preparation.session.also { it.acquire() }
+                    session = borrowed
                     delegate = RangeSourceDataSource(
-                        source = preparation.source,
-                        lengthBytes = preparation.lengthBytes,
+                        source = borrowed.source,
+                        lengthBytes = borrowed.lengthBytes,
+                        ownsSource = false,
                     )
                     delegateSpec = dataSpec
                 }
@@ -105,6 +116,8 @@ internal class FeeAwareDataSource(
             inner?.close()
         } finally {
             inner = null
+            session?.release()
+            session = null
             transferEnded()
         }
     }
