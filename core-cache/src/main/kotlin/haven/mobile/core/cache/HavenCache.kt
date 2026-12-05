@@ -18,6 +18,14 @@ interface HavenCache {
     fun stream(ref: PieceRef): Flow<ByteArray>
 
     /**
+     * Live variant of [stream]: emits the piece's contiguous prefix while foc's fanout
+     * transfer is still running (foc-cache 0.7.0). Bytes are not yet whole-piece verified;
+     * the flow fails if the transfer/verification fails. Defaults to [stream] so fakes
+     * and tests need not implement it.
+     */
+    fun streamLive(ref: PieceRef): Flow<ByteArray> = stream(ref)
+
+    /**
      * The piece as a local file. On a miss it's fetched and [transform]ed once, and the output is
      * what's kept. In unlocked mode pass `decryptOnStore` for every gated piece — the store holds one
      * form per piece and doesn't record which.

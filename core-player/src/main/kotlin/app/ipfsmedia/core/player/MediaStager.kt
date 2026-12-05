@@ -318,7 +318,9 @@ class MediaStager @Inject constructor(
         val piece = handle.piece
         scope.launch(Dispatchers.IO) {
             try {
-                havenCache.stream(ctx.piece).collect { chunk -> piece.append(chunk) }
+                // streamLive, not stream: foc's stream emits only after the piece is
+                // verified and installed, which would gate playback on the full download.
+                havenCache.streamLive(ctx.piece).collect { chunk -> piece.append(chunk) }
                 piece.complete()
             } catch (e: CancellationException) {
                 piece.fail(java.io.IOException("fanout stream cancelled", e))

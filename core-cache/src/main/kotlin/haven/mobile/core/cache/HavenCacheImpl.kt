@@ -146,6 +146,10 @@ class HavenCacheImpl @Inject constructor(
         requireFocCache().stream(ref).collect { chunk -> emit(chunk) }
     }.flowOn(Dispatchers.IO)
 
+    override fun streamLive(ref: PieceRef): Flow<ByteArray> = flow {
+        requireFocCache().streamLive(ref).collect { chunk -> emit(chunk) }
+    }.flowOn(Dispatchers.IO)
+
     override suspend fun file(ref: PieceRef, transform: PieceTransform?): Result<File> =
         withContext(Dispatchers.IO) {
             runCatching { requireFocCache().file(ref, transform) }
