@@ -154,6 +154,10 @@ jobs:
       contents: write
 
     steps:
+      # `gh` needs a git checkout to resolve the repository.
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Download the universal APK
         uses: actions/download-artifact@v4
         with:
