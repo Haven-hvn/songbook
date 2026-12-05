@@ -9,7 +9,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import dev.ic.kotlin.crypto.fee.Fee
 import dev.ic.kotlin.crypto.fee.FeeRangeSource
-import haven.mobile.core.cache.ProgressivePieceFile
+import haven.mobile.core.cache.PieceByteSource
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -294,7 +294,7 @@ class FeeDataSource(
  * A non-CAR payload is the blob itself, as in [CarFeeRangeSource].
  */
 class ProgressiveCarFeeRangeSource(
-    private val piece: ProgressivePieceFile,
+    private val piece: PieceByteSource,
 ) : FeeRangeSource, Closeable {
 
     private data class Extent(val logicalStart: Long, val fileStart: Long, val length: Long)
@@ -387,8 +387,13 @@ class ProgressiveCarFeeRangeSource(
                 throw IllegalStateException("CAR indexing reached end of file at $nextFilePos needing logical $logicalEnd")
             }
             val frameStart = nextFilePos
-            val frameLen = readVarintAt(frameStart)
-                ?: throw IOException("Truncated CAR frame length at $frameStart")
+            val frameLen = readVarintAt(frameStart) ?: run {
+                // A streamed piece can report its total only once the stream lands;
+                // a varint read at the frontier may have raced that and come back empty.
+                val totalNow = piece.totalBytes
+                if (allowEof && totalNow != null && frameStart >= totalNow) return
+                throw IOException("Truncated CAR frame length at $frameStart")
+            }
             val cidStart = frameStart + frameLen.first
             val (codec, cidLen) = parseCidAt(cidStart)
                 ?: throw IOException("Truncated CAR CID at $cidStart")

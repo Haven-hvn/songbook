@@ -49,7 +49,7 @@ class ProgressivePieceFile(
     val file: File,
     private val transport: RangeTransport,
     private val chunkBytes: Int = DEFAULT_CHUNK_BYTES,
-) : Closeable {
+) : PieceByteSource {
 
     private val lock = ReentrantLock()
     private val changed = lock.newCondition()
@@ -59,7 +59,7 @@ class ProgressivePieceFile(
     private var closed = false
 
     @Volatile
-    var totalBytes: Long? = null
+    override var totalBytes: Long? = null
         private set
 
     @Volatile
@@ -76,7 +76,7 @@ class ProgressivePieceFile(
         }
 
     /** Learns the total size (one 1-byte range fetch) if no download has revealed it yet. */
-    fun awaitTotalBytes(): Long {
+    override fun awaitTotalBytes(): Long {
         totalBytes?.let { return it }
         readAt(0, 1)
         return totalBytes ?: throw IOException("Piece endpoint did not report a total size for ${file.name}")
@@ -113,7 +113,7 @@ class ProgressivePieceFile(
      * (waiting for an in-flight download covering them when there is one) and returns only
      * once every byte is on disk.
      */
-    fun readAt(offset: Long, length: Int): ByteArray {
+    override fun readAt(offset: Long, length: Int): ByteArray {
         require(offset >= 0 && length >= 0) { "negative range $offset/$length" }
         if (length == 0) return ByteArray(0)
         ensureRange(offset, length)

@@ -257,7 +257,7 @@ class MediaStager @Inject constructor(
         // the rest as the player reads (seek = fetch that range first). Only when that is
         // impossible do we fall back to fetching the whole piece before playback.
         if (!havenCache.exists(ctx.piece.pieceCid)) {
-            tryProgressiveStreaming(ctx, contentKey)?.let { preparation ->
+            tryFanoutStreaming(ctx, contentKey)?.let { preparation ->
                 _states.update { it - request.recordKey }
                 return preparation
             }
@@ -299,22 +299,37 @@ class MediaStager @Inject constructor(
     }
 
     /**
-     * Attempts true streaming for a not-yet-cached piece. Returns null (caller falls back
-     * to the whole-piece fetch) when the piece has no direct endpoint, the head bytes
-     * cannot be fetched, or the blob is not a seekable Scheme 2 FEE blob. On success the
-     * background prefetch walks the piece in order while [FeeDataSource] /
-     * [RangeSourceDataSource] range-fetch whatever the player reads next — playback starts
-     * after the first chunks, not the full download. No background [stage] is launched:
-     * it would download the same piece a second time through foc-cache while it plays.
+     * Attempts streaming playback for a not-yet-cached piece over foc-cache's fanout.
+     * Returns null (caller falls back to the whole-piece fetch) when streaming cannot
+     * open, the head bytes cannot be fetched, or the blob is not a seekable Scheme 2
+     * FEE blob. On success foc's multi-provider stream appends the piece in order while
+     * [FeeDataSource] / [RangeSourceDataSource] read the landed prefix — playback starts
+     * after the first chunks, not the full download, and retrieval keeps foc's hedging
+     * and failover instead of a single hand-rolled range endpoint. No background [stage]
+     * is launched: it would download the same piece a second time while it plays.
+     * Closing the returned source closes the piece, which stops the collector.
      */
-    private suspend fun tryProgressiveStreaming(
+    private suspend fun tryFanoutStreaming(
         ctx: StageContext,
         contentKey: ByteArray?,
     ): StreamingPreparation? {
-        val handle = runCatching { havenCache.openProgressive(ctx.piece) }.getOrNull() ?: return null
+        val handle = runCatching { havenCache.openStreamed(ctx.piece) }.getOrNull() ?: return null
         publish(ctx.recordKey, StageState.Working(StageStep.FETCHING, totalBytes = ctx.totalBytes))
-        handle.piece.startPrefetch(scope)
-        val source = ProgressiveCarFeeRangeSource(handle.piece)
+        val piece = handle.piece
+        scope.launch(Dispatchers.IO) {
+            try {
+                havenCache.stream(ctx.piece).collect { chunk -> piece.append(chunk) }
+                piece.complete()
+            } catch (e: CancellationException) {
+                piece.fail(java.io.IOException("fanout stream cancelled", e))
+                throw e
+            } catch (e: Exception) {
+                // Includes the IOException append() throws once the player closes the
+                // piece: fail() is a no-op then, and the collection simply ends.
+                piece.fail(e as? java.io.IOException ?: java.io.IOException(e))
+            }
+        }
+        val source = ProgressiveCarFeeRangeSource(piece)
         return try {
             if (ctx.media.isEncrypted) {
                 val key = contentKey ?: throw IllegalStateException("encrypted piece without a key")
@@ -339,7 +354,7 @@ class MediaStager @Inject constructor(
             throw e
         } catch (e: Exception) {
             Timber.tag(TAG).i(
-                "progressive streaming unavailable for %s, fetching whole piece instead: %s",
+                "fanout streaming unavailable for %s, fetching whole piece instead: %s",
                 ctx.recordKey,
                 e.message,
             )
