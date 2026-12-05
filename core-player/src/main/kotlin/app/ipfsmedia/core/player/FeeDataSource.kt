@@ -52,7 +52,8 @@ private fun parseCidBytes(data: ByteArray, offset: Int): CidInfo? {
     val (digestLen, p4) = readVarintBytes(data, p3) ?: return null
     if (digestLen <= 0 || digestLen > 128 || data.size - p4 < digestLen) return null
     val end = p4 + digestLen.toInt()
-    return CidInfo(codec, end - offset, data.copyOfRange(p3, end))
+    // The multihash starts at its code varint (p2), matching bare dag-pb link hashes.
+    return CidInfo(codec, end - offset, data.copyOfRange(p2, end))
 }
 
 private data class DagPbLink(val hash: ByteArray, val tsize: Long?)
@@ -406,6 +407,7 @@ class FeeDataSource(
     private var cachedChunk: ByteArray? = null
     private var envelope: dev.ic.kotlin.crypto.fee.FeeEnvelope? = preloadedEnvelope
     private var cek: ByteArray? = preloadedCek
+    private var cekFailure: Exception? = null
 
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
@@ -423,12 +425,12 @@ class FeeDataSource(
             throw IOException("Invalid FEE envelope", e)
         }
         require(env.alg == Fee.ALG_STREAM) { "FeeDataSource requires Scheme 2 (STREAM), got alg ${env.alg}" }
-        if (cek == null) {
-            cek = try {
-                if (keyIsKek) env.unwrapCek(key) else key.copyOf()
-            } catch (e: Exception) {
-                throw IOException("Invalid FEE envelope", e)
-            }
+        if (cek == null && cekFailure == null) {
+            // Deferred: a wrong key surfaces as an IOException on first read, not here,
+            // so open() behaviour matches a plain DataSource.
+            runCatching { if (keyIsKek) env.unwrapCek(key) else key.copyOf() }
+                .onSuccess { cek = it }
+                .onFailure { cekFailure = it as? Exception ?: Exception(it) }
         }
         chunkSize = env.chunkSize
         position = startPosition
@@ -454,7 +456,10 @@ class FeeDataSource(
         val chunk = cachedChunk?.takeIf { cachedChunkStart == chunkStart } ?: run {
             val len = minOf(chunkSize.toLong(), plaintextLength - chunkStart).toInt()
             val plain = try {
-                Fee.decryptRangeWithCek(source, checkNotNull(envelope), chunkStart, len, checkNotNull(cek))
+                val unwrapped = cek ?: throw IOException("FEE CEK unwrap failed", cekFailure)
+                Fee.decryptRangeWithCek(source, checkNotNull(envelope), chunkStart, len, unwrapped)
+            } catch (e: IOException) {
+                throw e
             } catch (e: Exception) {
                 throw IOException("FEE range decryption failed at plaintext offset $chunkStart", e)
             }
@@ -535,7 +540,6 @@ class ProgressiveCarFeeRangeSource(
         if (rawFile) {
             return piece.awaitTotalBytes().also { cachedSize = it }
         }
-        tryFastIndexLocked()
         // Index until we hold an envelope-sized prefix, then derive the exact blob size.
         // A blob smaller than the probe simply indexes to EOF.
         ensureIndexedLocked(ENVELOPE_READ_BYTES.toLong(), allowEof = true)
@@ -561,7 +565,10 @@ class ProgressiveCarFeeRangeSource(
         if (length == 0) return ByteArray(0)
         ensureHeaderLocked()
         if (rawFile) return piece.readAt(offset, length)
-        tryFastIndexLocked()
+        // Only a read past the sequentially indexed frontier (an extractor seek to a
+        // trailing index, or a playhead jump) pays for the head+tail fast index; head
+        // reads index sequentially so early playback never fetches the tail early.
+        if (offset > indexedLogical) tryFastIndexLocked()
         ensureIndexedLocked(offset + length)
         readAtLocked(offset, length)
     }
