@@ -141,3 +141,46 @@ jobs:
           name: app-debug-x86_64
           path: app/build/outputs/apk/debug/app-x86_64-debug.apk
           if-no-files-found: error
+
+  # Full release runs (tag pushes only): the APKs built by the `build` job above are
+  # published as GitHub Release assets, so every `v*` tag ships its APKs like every
+  # previous release (v0.1.16 onward). Needs `contents: write` for the `gh` CLI.
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download the universal APK
+        uses: actions/download-artifact@v4
+        with:
+          name: app-debug
+          path: apks
+
+      - name: Download the x86_64 APK
+        uses: actions/download-artifact@v4
+        with:
+          name: app-debug-x86_64
+          path: apks
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -la apks
+          {
+            echo "Debug APKs built by GitHub Actions."
+            echo
+            echo "APKs (debug, same as previous releases):"
+            echo "- \`app-debug.apk\` (universal) sha256 \`$(sha256sum apks/app-debug.apk | cut -d' ' -f1)\`"
+            echo "- \`app-x86_64-debug.apk\` sha256 \`$(sha256sum apks/app-x86_64-debug.apk | cut -d' ' -f1)\`"
+          } > release-notes.md
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" apks/app-debug.apk apks/app-x86_64-debug.apk --clobber
+          else
+            gh release create "$TAG" --title "$TAG" --notes-file release-notes.md apks/app-debug.apk apks/app-x86_64-debug.apk
+          fi
