@@ -15,6 +15,7 @@ import app.ipfsmedia.core.library.LibraryState
 import app.ipfsmedia.core.library.Origin
 import app.ipfsmedia.core.library.PUBLIC_GROUP_KEY
 import app.ipfsmedia.core.library.PlayableEntry
+import app.ipfsmedia.core.library.ShareLink
 import app.ipfsmedia.core.library.PlaybackMode
 import app.ipfsmedia.core.library.PlaylistChoice
 import app.ipfsmedia.core.library.countOf
@@ -185,7 +186,7 @@ class ShellViewModel @Inject constructor(
                 states.forEach { (recordKey, state) ->
                     val title = library.value.item(recordKey)?.title ?: "This upload"
                     when (state) {
-                        DownloadState.Running -> Unit
+                        DownloadState.Running, DownloadState.Queued, DownloadState.Paused -> Unit
                         DownloadState.NeedsSignature -> {
                             dialog = ShellDialog.ApproveDownloadSignature(recordKey, title)
                             downloads.dismiss(recordKey)
