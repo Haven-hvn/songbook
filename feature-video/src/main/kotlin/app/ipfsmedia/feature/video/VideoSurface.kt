@@ -33,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -70,7 +71,7 @@ fun VideoSurface(player: Player?, aspectRatio: Float?, modifier: Modifier = Modi
     ) {
         AndroidView(
             factory = { context -> SurfaceView(context).also { surface = it } },
-            modifier = Modifier.aspectRatio(effectiveAspect ?: VIDEO_ASPECT).then(androidx.compose.ui.Modifier.then(androidx.compose.ui.graphics.graphicsLayer { rotationZ = rotationDegrees.toFloat() })),
+            modifier = Modifier.aspectRatio(effectiveAspect ?: VIDEO_ASPECT).then(graphicsLayer { rotationZ = rotationDegrees.toFloat() }),
         )
     }
     DisposableEffect(player, surface) {

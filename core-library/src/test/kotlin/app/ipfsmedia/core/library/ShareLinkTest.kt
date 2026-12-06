@@ -1,7 +1,7 @@
 package app.ipfsmedia.core.library
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
-import org.junit.Test
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNull
 class ShareLinkTest {
     @Test fun `entity id round trips as url param`() {
         val url = ShareLink.urlFor("0xabc")
