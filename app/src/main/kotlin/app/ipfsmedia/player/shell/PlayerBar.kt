@@ -106,7 +106,7 @@ fun PlayerBar(
                 contentColor = colors.textPrimary,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(if (!expanded) Sizes.playerBarHeightCompact else if (width.isCompact) Sizes.playerBarHeightCompact else Sizes.playerBarHeight)
+                    .height(if (!expanded) Sizes.touchTarget else if (width.isCompact) Sizes.playerBarHeightCompact else Sizes.playerBarHeight)
                     .dropTarget(DropTarget.PlayerBar, barTargetId),
             ) {
                 Column {
@@ -140,14 +140,14 @@ fun PlayerBar(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    IconAction(
+                                    if (expanded) IconAction(
                                         icon = AppIcons.Shuffle,
                                         label = if (state.shuffle) "Shuffle is on" else "Shuffle",
                                         onClick = player::toggleShuffle,
                                         selected = state.shuffle,
                                         shortcut = ShortcutAction.SHUFFLE,
                                     )
-                                    IconAction(
+                                    if (expanded) IconAction(
                                         icon = AppIcons.SkipPrevious,
                                         label = "Previous",
                                         onClick = player::previous,
@@ -162,7 +162,7 @@ fun PlayerBar(
                                         enabled = state.hasNext,
                                         shortcut = ShortcutAction.NEXT,
                                     )
-                                    IconAction(
+                                    if (expanded) IconAction(
                                         icon = if (state.repeat == RepeatMode.ONE) AppIcons.RepeatOne else AppIcons.Repeat,
                                         label = when (state.repeat) {
                                             RepeatMode.OFF -> "Repeat"
@@ -188,7 +188,7 @@ fun PlayerBar(
                                 horizontalArrangement = Arrangement.End,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                if (state.isVideo) {
+                                if (expanded && state.isVideo) {
                                     IconAction(
                                         icon = AppIcons.Fullscreen,
                                         label = "Full screen",
@@ -198,7 +198,7 @@ fun PlayerBar(
                                 }
                                 IconAction(icon = if (expanded) AppIcons.ExpandMore else AppIcons.ExpandLess, label = if (expanded) "Minimize player bar" else "Expand player bar", onClick = { expanded = !expanded })
                                 QueueButton(count = state.queue.size, open = queueOpen, onToggle = onToggleQueue, onRest = onOpenQueue)
-                                if (width != WidthClass.Medium) {
+                                if (expanded && width != WidthClass.Medium) {
                                     VolumeControl(
                                         volume = state.volume,
                                         onVolume = player::setVolume,
@@ -210,8 +210,7 @@ fun PlayerBar(
                             }
                         }
                     }
-                    if (width.isCompact) {
-                        // No room for the seek bar: a thin line shows how far along it is.
+                    if (width.isCompact && expanded) {
                         ProgressLine(positionMs = position, durationMs = state.durationMs)
                     }
                 }
