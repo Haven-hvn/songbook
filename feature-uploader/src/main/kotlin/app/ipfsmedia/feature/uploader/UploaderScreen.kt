@@ -124,6 +124,7 @@ fun UploaderScreen(address: String) {
                         refusal = refusal,
                         choices = listOf(
                             SplitChoice("Play next", AppIcons.PlayNext, { actions.perform(Destination.PlayNext, all) }, refusal),
+SplitChoice("Shuffle all", AppIcons.Shuffle, { actions.perform(Destination.PlayShuffle, all) }, refusal),
                             SplitChoice("Add to queue", AppIcons.AddToQueue, { actions.perform(Destination.AddToQueue, all) }, refusal),
                         ),
                     )

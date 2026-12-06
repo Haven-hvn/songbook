@@ -84,6 +84,13 @@
                     android:host="connect"
                     android:scheme="ipfsmedia" />
             </intent-filter>
+            <intent-filter android:autoVerify="false">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:host="watch" android:scheme="ipfsmedia" />
+                <data android:host="haven-dapp.pages.dev" android:scheme="https" />
+            </intent-filter>
         </activity>
 
     </application>

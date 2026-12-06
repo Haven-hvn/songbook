@@ -52,6 +52,7 @@ class WindowSignals {
 
     /** Bumped when the media notification was tapped: show what is playing. */
     var openNowPlayingRequests: Int by mutableIntStateOf(0)
+    var pendingEntityId: String? by mutableStateOf(null)
 
     /** A crash note left by the previous run, shown once. */
     var crashNote: String? by mutableStateOf(null)
@@ -157,6 +158,8 @@ class MainActivity : ComponentActivity() {
         // only when it is a WalletConnect envelope. Anything else is ignored: the link carries
         // no command and nothing in it is trusted.
         val data = intent.data ?: return
+        app.ipfsmedia.core.library.ShareLink.entityIdFrom(data.toString())?.let { signals.pendingEntityId = it; return }
+        if (data.scheme == "ipfsmedia" && data.host == "watch") { data.getQueryParameter(app.ipfsmedia.core.library.ShareLink.PARAM)?.let { signals.pendingEntityId = it }; return }
         if (data.scheme != WALLET_RETURN_SCHEME || data.host != WALLET_RETURN_HOST) return
         val link = data.toString()
         if (!link.contains("wc_ev") && !link.contains("wc:")) return

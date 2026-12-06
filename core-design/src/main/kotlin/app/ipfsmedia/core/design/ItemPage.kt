@@ -39,6 +39,9 @@ fun RowScope.ItemPageActions(item: LibraryItem) {
         refusal = locked,
         choices = listOf(
             SplitChoice("Play next", AppIcons.PlayNext, { actions.perform(Destination.PlayNext, payload) }, locked),
+            SplitChoice("Shuffle all", AppIcons.Shuffle, { actions.perform(Destination.PlayShuffle, payload) }, locked),
+            SplitChoice("Share", AppIcons.Share, { actions.perform(Destination.Share, payload) }, locked),
+            SplitChoice("Prepare all (download)", AppIcons.Download, { actions.perform(Destination.Download, payload) }, locked),
             SplitChoice("Add to queue", AppIcons.AddToQueue, { actions.perform(Destination.AddToQueue, payload) }, locked),
             SplitChoice(
                 label = "Download",

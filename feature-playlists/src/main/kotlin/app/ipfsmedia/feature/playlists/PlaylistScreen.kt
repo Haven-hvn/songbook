@@ -138,6 +138,7 @@ fun PlaylistScreen(playlistId: Long) {
                                 refusal = empty,
                                 choices = listOf(
                                     SplitChoice("Play next", AppIcons.PlayNext, { actions.perform(Destination.PlayNext, payload) }, empty),
+SplitChoice("Shuffle all", AppIcons.Shuffle, { actions.perform(Destination.PlayShuffle, payload) }, empty),
                                     SplitChoice("Add to queue", AppIcons.AddToQueue, { actions.perform(Destination.AddToQueue, payload) }, empty),
                                 ),
                             )

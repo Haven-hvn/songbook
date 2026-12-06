@@ -131,6 +131,9 @@ fun MainShell(shell: ShellViewModel, installers: Set<EntryProviderInstaller>, si
     LaunchedEffect(signals.openNowPlayingRequests) {
         if (signals.openNowPlayingRequests > 0) navigation.open(NowPlayingRoute)
     }
+    LaunchedEffect(signals.pendingEntityId) {
+        signals.pendingEntityId?.let { id -> navigation.open(app.ipfsmedia.core.navigation.mediaRoute(id, isVideo = false)); signals.pendingEntityId = null }
+    }
 
     LaunchedEffect(shell, navigation) {
         shell.events.collect { event ->
@@ -152,6 +155,10 @@ fun MainShell(shell: ShellViewModel, installers: Set<EntryProviderInstaller>, si
                 // Only when that page is the one showing: a playlist can be deleted from the
                 // sidebar or the playlists page while something else is open.
                 is ShellEvent.LeavePage -> if (navigation.current == event.route) navigation.back()
+                is ShellEvent.OpenVideo -> { navigation.open(event.route); fullscreen = true }
+                is ShellEvent.Share -> {
+                    scope.launch { snackbar.showSnackbar(event.url) }
+                }
                 ShellEvent.FocusSearch -> {
                     navigation.open(SearchRoute)
                     searchFocusRequests++
@@ -276,7 +283,7 @@ fun MainShell(shell: ShellViewModel, installers: Set<EntryProviderInstaller>, si
                             }
                         }
                     }
-                    PlayerBar(
+                    if (navigation.current !is NowPlayingRoute) PlayerBar(
                         shell = shell,
                         queueOpen = queueOpen,
                         onToggleQueue = { queueOpen = !queueOpen },

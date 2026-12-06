@@ -79,7 +79,7 @@ fun Sidebar(
 
     fun open(route: Route) {
         // Choosing the section that is already showing takes it back to its first page.
-        if (route is SectionRoute && route == section && current != route) navigator.resetSection()
+        if (route is SectionRoute && current != route) navigator.resetSection()
         navigator.open(route, inHomeSection = true)
         onNavigated()
     }

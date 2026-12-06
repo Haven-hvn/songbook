@@ -63,6 +63,8 @@ sealed interface ShellEvent {
 
     /** A one-line notice. With [undo] it offers Undo, which takes back the latest action. */
     data class Notice(val text: String, val undo: Boolean = false) : ShellEvent
+    data class OpenVideo(val route: Route) : ShellEvent
+    data class Share(val url: String) : ShellEvent
 
     /** Leave [route] if it is the page being shown: its subject was just deleted. */
     data class LeavePage(val route: Route) : ShellEvent
@@ -337,7 +339,7 @@ class ShellViewModel @Inject constructor(
     private suspend fun performMedia(destination: Destination, payload: DragPayload.Media, origin: Origin) {
         val entries = payload.entries
         when (destination) {
-            Destination.PlayNow, Destination.PlayNowStaged, Destination.PlayNext, Destination.AddToQueue, is Destination.QueueAt ->
+            Destination.PlayNow, Destination.PlayNowStaged, Destination.PlayNext, Destination.PlayShuffle, Destination.AddToQueue, is Destination.QueueAt ->
                 queue(destination, entries, payload.lockedReason, origin, payload.label)
 
             Destination.Favourite -> {
@@ -359,6 +361,10 @@ class ShellViewModel @Inject constructor(
                     undo = { userData.addFavourites(targets) },
                     redo = { targets.forEach { userData.removeFavourite(it.recordKey, it.chapterIndex) } },
                 )
+            }
+
+            Destination.Share -> {
+                ShareLink.urlFor(entries.firstOrNull()?.recordKey)?.let { _events.tryEmit(ShellEvent.Share(it)) } ?: notice("Nothing to share")
             }
 
             Destination.Download -> {
@@ -438,7 +444,7 @@ class ShellViewModel @Inject constructor(
             }
 
             // Not offered for media; listed so a new destination cannot be forgotten here.
-            Destination.Follow, Destination.Unfollow, Destination.Pin, Destination.Unpin,
+            Destination.Share, Destination.Follow, Destination.Unfollow, Destination.Pin, Destination.Unpin,
             Destination.RenamePlaylist, Destination.DeletePlaylist,
             -> Unit
         }
@@ -446,7 +452,7 @@ class ShellViewModel @Inject constructor(
 
     private suspend fun performPlaylist(destination: Destination, payload: DragPayload.Playlist) {
         when (destination) {
-            Destination.PlayNow, Destination.PlayNowStaged, Destination.PlayNext, Destination.AddToQueue, is Destination.QueueAt -> {
+            Destination.PlayNow, Destination.PlayNowStaged, Destination.PlayNext, Destination.PlayShuffle, Destination.AddToQueue, is Destination.QueueAt -> {
                 val entries = userData.getPlaylistEntries(payload.id).map { it.entry.toPlayable() }
                 queue(destination, entries, lockedReason = null, origin = Origin.Library, label = payload.name)
             }
@@ -542,6 +548,11 @@ class ShellViewModel @Inject constructor(
         }
     }
 
+    private fun maybeOpenVideo(entries: List<PlayableEntry>, start: Int) {
+        val e = entries.getOrNull(start) ?: entries.firstOrNull() ?: return
+        if (e.kind.name == "VIDEO") _events.tryEmit(ShellEvent.OpenVideo(app.ipfsmedia.core.navigation.VideoRoute(e.recordKey)))
+    }
+
     /** Playing and queueing, shared by media and playlists. */
     private fun queue(
         destination: Destination,
@@ -581,12 +592,20 @@ class ShellViewModel @Inject constructor(
                     entries
                 }
                 val outcome = player.playEntries(chosen)
+                chosen.firstOrNull()?.let { downloads.prioritize(it.recordKey) }
+                maybeOpenVideo(chosen, 0)
                 report(outcome, "Playing $label")
                 if (!outcome.nothingAdded && before.entries.size > 1) {
                     // Replacing a queue someone built by hand is the one destructive thing
                     // "Play" does, so it can be taken back.
                     undoStack.push(UndoEntry("Queue replaced", undo = { player.restore(before) }))
                 }
+            }
+            Destination.PlayShuffle -> {
+                val outcome = player.playEntries(entries, shuffle = true)
+                entries.firstOrNull()?.let { downloads.prioritize(it.recordKey) }
+                maybeOpenVideo(entries, 0)
+                report(outcome, "Shuffling $label")
             }
             Destination.PlayNext -> report(player.playNext(entries), "Playing $label next")
             Destination.AddToQueue -> report(player.addToQueue(entries), "Added $label to the queue")

@@ -160,7 +160,7 @@ class PlayerConnection @Inject constructor(
 
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
-            publish(player, rowsChanged = events.contains(Player.EVENT_TIMELINE_CHANGED))
+            publish(player, rowsChanged = events.contains(Player.EVENT_TIMELINE_CHANGED) || events.contains(Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED))
         }
     }
 
@@ -188,7 +188,8 @@ class PlayerConnection @Inject constructor(
             hasNext = player.hasNextMediaItem(),
             hasPrevious = player.hasPreviousMediaItem(),
             videoAspectRatio = if (size.width > 0 && size.height > 0) {
-                size.width * size.pixelWidthHeightRatio / size.height
+                val raw = size.width * size.pixelWidthHeightRatio / size.height
+                if (size.unappliedRotationDegrees % 180 == 90) 1f / raw else raw
             } else {
                 null
             },
@@ -239,7 +240,7 @@ class PlayerConnection @Inject constructor(
      * A long item that is played as one piece (a video, an album with no songs) continues from
      * where it was left when [continueFromSaved] is set.
      */
-    fun playEntries(entries: List<PlayableEntry>, startIndex: Int = 0, continueFromSaved: Boolean = true): QueueOutcome {
+    fun playEntries(entries: List<PlayableEntry>, startIndex: Int = 0, continueFromSaved: Boolean = true, shuffle: Boolean = false): QueueOutcome {
         val admission = admit(entries, startIndex)
         if (admission.entries.isEmpty()) return QueueOutcome(0, admission.skipped)
         val items = itemsFor(admission.entries)
@@ -251,6 +252,7 @@ class PlayerConnection @Inject constructor(
                 null
             }
             status.clear()
+            player.shuffleModeEnabled = shuffle
             player.setMediaItems(items, admission.startIndex, startMs ?: C.TIME_UNSET)
             player.prepare()
             player.play()

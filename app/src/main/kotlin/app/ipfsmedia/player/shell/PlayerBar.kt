@@ -94,6 +94,7 @@ fun PlayerBar(
     val barTargetId = remember { Any() }
     val barVisual = drag.visualFor(barTargetId, DropTarget.PlayerBar)
     var mutedFrom by rememberSaveable { mutableFloatStateOf(1f) }
+    var expanded by rememberSaveable { mutableStateOf(true) }
 
     AlwaysDark {
         val colors = appColors
@@ -104,7 +105,7 @@ fun PlayerBar(
                 contentColor = colors.textPrimary,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(if (width.isCompact) Sizes.playerBarHeightCompact else Sizes.playerBarHeight)
+                    .height(if (!expanded) Sizes.playerBarHeightCompact else if (width.isCompact) Sizes.playerBarHeightCompact else Sizes.playerBarHeight)
                     .dropTarget(DropTarget.PlayerBar, barTargetId),
             ) {
                 Column {
@@ -130,6 +131,7 @@ fun PlayerBar(
                                 enabled = state.hasNext,
                                 shortcut = ShortcutAction.NEXT,
                             )
+                            IconAction(icon = if (expanded) AppIcons.ExpandMore else AppIcons.ExpandLess, label = if (expanded) "Minimize player bar" else "Expand player bar", onClick = { expanded = !expanded })
                             QueueButton(count = state.queue.size, open = queueOpen, onToggle = onToggleQueue, onRest = onOpenQueue)
                         } else {
                             Column(
@@ -171,7 +173,7 @@ fun PlayerBar(
                                         shortcut = ShortcutAction.REPEAT,
                                     )
                                 }
-                                SeekBar(
+                                if (expanded) SeekBar(
                                     positionMs = { position },
                                     durationMs = state.durationMs,
                                     onSeek = player::seekTo,
@@ -193,6 +195,7 @@ fun PlayerBar(
                                         shortcut = ShortcutAction.FULLSCREEN,
                                     )
                                 }
+                                IconAction(icon = if (expanded) AppIcons.ExpandMore else AppIcons.ExpandLess, label = if (expanded) "Minimize player bar" else "Expand player bar", onClick = { expanded = !expanded })
                                 QueueButton(count = state.queue.size, open = queueOpen, onToggle = onToggleQueue, onRest = onOpenQueue)
                                 if (width != WidthClass.Medium) {
                                     VolumeControl(

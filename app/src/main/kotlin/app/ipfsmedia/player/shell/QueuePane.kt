@@ -102,6 +102,7 @@ fun QueuePane(shell: ShellViewModel, onClose: () -> Unit, modifier: Modifier = M
                         onClick = {
                             val before = player.clear()
                             shell.queueCleared(before)
+                            onClose()
                         },
                     )
                     IconAction(

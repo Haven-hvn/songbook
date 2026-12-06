@@ -75,6 +75,8 @@ object AppIcons {
     val Error: ImageVector by lazy { symbol("Error", "M480-280q17 0 28.5-11.5T520-320q0-17-11.5-28.5T480-360q-17 0-28.5 11.5T440-320q0 17 11.5 28.5T480-280Zm0-160q17 0 28.5-11.5T520-480v-160q0-17-11.5-28.5T480-680q-17 0-28.5 11.5T440-640v160q0 17 11.5 28.5T480-440Zm0 360q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Z") }
 
     /** Material Symbol `expand_less`. */
+    val Rotate: ImageVector by lazy { symbol("Rotate", "M480-160q-134 0-227.5-93.5T160-480q0-134 93.5-227.5T480-800q84 0 155 40.5T740-660h-92q-17 0-28.5-11.5T608-680q0-17 11.5-28.5T648-720h160q17 0 28.5 11.5T848-680v160q0 17-11.5 28.5T808-480q-17 0-28.5-11.5T768-520q0-17 11.5-28.5T808-520h-4q-35-95-116-149t-178-54Z") }
+    val Share: ImageVector by lazy { symbol("Share", "M720-80q-50 0-85-35t-35-85q0-7 1-14.5t3-13.5L289-392q-11 8-23 11.5T240-400q-50 0-85-35t-35-85q0-50 35-85t85-35q23 0 43 11.5t35 28.5l315-180q-1-6-1-13 0-50 35-85t85-35q50 0 85 35t35 85q0 50-35 85t-85 35q-23 0-43-11.5T694-679L379-499q1 6 1 13t-1 13l315 180q11-17 35-28.5T760-320q50 0 85 35t35 85q0 50-35 85t-125 35Z") }
     val ExpandLess: ImageVector by lazy { symbol("ExpandLess", "M480-529 324-373q-11 11-28 11t-28-11q-11-11-11-28t11-28l184-184q6-6 13-8.5t15-2.5q8 0 15 2.5t13 8.5l184 184q11 11 11 28t-11 28q-11 11-28 11t-28-11L480-529Z") }
 
     /** Material Symbol `expand_more`. */
@@ -294,6 +296,8 @@ object AppIcons {
         "Edit" to { Edit },
         "Error" to { Error },
         "ExpandLess" to { ExpandLess },
+        "Rotate" to { Rotate },
+        "Share" to { Share },
         "ExpandMore" to { ExpandMore },
         "Favourite" to { Favourite },
         "FavouriteOutline" to { FavouriteOutline },

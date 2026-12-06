@@ -61,7 +61,8 @@ import kotlinx.coroutines.delay
  * to draw on and takes it back when it leaves the screen. Letterboxed to the video's shape.
  */
 @Composable
-fun VideoSurface(player: Player?, aspectRatio: Float?, modifier: Modifier = Modifier) {
+fun VideoSurface(player: Player?, aspectRatio: Float?, modifier: Modifier = Modifier, rotationDegrees: Int = 0) {
+    val effectiveAspect = aspectRatio?.takeIf { it > 0f }?.let { if (rotationDegrees % 180 == 90) 1f / it else it }
     var surface by remember { mutableStateOf<SurfaceView?>(null) }
     Box(
         modifier = modifier.background(MaterialTheme.colorScheme.scrim),
@@ -69,7 +70,7 @@ fun VideoSurface(player: Player?, aspectRatio: Float?, modifier: Modifier = Modi
     ) {
         AndroidView(
             factory = { context -> SurfaceView(context).also { surface = it } },
-            modifier = Modifier.aspectRatio(aspectRatio?.takeIf { it > 0f } ?: VIDEO_ASPECT),
+            modifier = Modifier.aspectRatio(effectiveAspect ?: VIDEO_ASPECT).then(androidx.compose.ui.Modifier.then(androidx.compose.ui.graphics.graphicsLayer { rotationZ = rotationDegrees.toFloat() })),
         )
     }
     DisposableEffect(player, surface) {
@@ -104,6 +105,7 @@ fun VideoPlayerBox(
     val hovered by hoverSource.collectIsHoveredAsState()
     var touched by remember { mutableIntStateOf(0) }
     var pinned by remember { mutableStateOf(true) }
+    var rotation by remember { mutableStateOf(0) }
 
     // Controls stay while paused or waiting; while playing they go a moment after the last touch.
     LaunchedEffect(touched, state.isPlaying) {
@@ -132,7 +134,7 @@ fun VideoPlayerBox(
             }
             .semantics { contentDescription = "Video: ${state.current?.entry?.title.orEmpty()}" },
     ) {
-        VideoSurface(player = player, aspectRatio = state.videoAspectRatio, modifier = Modifier.fillMaxSize())
+        VideoSurface(player = player, aspectRatio = state.videoAspectRatio, rotationDegrees = rotation, modifier = Modifier.fillMaxSize())
 
         AlwaysDark {
             val colors = appColors
@@ -214,6 +216,10 @@ fun VideoPlayerBox(
                                 .weight(1f)
                                 .padding(horizontal = Space.x2),
                         )
+                        IconAction(icon = AppIcons.SkipPrevious, label = "Previous", onClick = { connection.previous(); touched++ }, enabled = true, tint = colors.textPrimary)
+                        IconAction(icon = AppIcons.SkipNext, label = "Next", onClick = { connection.next(); touched++ }, enabled = state.hasNext, tint = colors.textPrimary)
+                        IconAction(icon = AppIcons.Rotate, label = "Rotate video", onClick = { rotation = (rotation + 90) % 360; touched++ }, tint = colors.textPrimary)
+                        IconAction(icon = if (pinned) AppIcons.ExpandMore else AppIcons.ExpandLess, label = if (pinned) "Hide controls" else "Show controls", onClick = { pinned = !pinned }, tint = colors.textPrimary)
                         IconAction(
                             icon = if (fullscreen) AppIcons.FullscreenExit else AppIcons.Fullscreen,
                             label = if (fullscreen) "Leave full screen" else "Full screen",
@@ -244,26 +250,7 @@ fun VideoPlayerBox(
                     )
                 }
             }
-            if (!state.isPlaying && !state.showsBuffering && state.waitingOn == null && state.blocked == null) {
-                // A large play button in the middle while paused: an obvious touch target.
-                Surface(
-                    onClick = {
-                        connection.togglePlay()
-                        touched++
-                    },
-                    shape = Radius.full,
-                    color = colors.accentFill,
-                    contentColor = colors.onAccentFill,
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .size(Sizes.touchTarget + Space.x4)
-                        .semantics { contentDescription = "Play" },
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(imageVector = AppIcons.Play, contentDescription = null, modifier = Modifier.size(Sizes.iconLarge))
-                    }
-                }
-            }
+
         }
     }
 }

@@ -12,12 +12,14 @@ sealed interface Destination {
     /** Play after staging the whole file to disk, instead of streaming it chunk-by-chunk. */
     data object PlayNowStaged : Destination
     data object PlayNext : Destination
+    data object PlayShuffle : Destination
     data object AddToQueue : Destination
 
     /** A position in the queue, reached by carrying an item into the open queue. */
     data class QueueAt(val index: Int) : Destination
 
     data object Favourite : Destination
+    data object Share : Destination
     data object Unfavourite : Destination
     data object Download : Destination
 
@@ -102,6 +104,7 @@ private fun mediaOptions(payload: DragPayload.Media, context: DestinationContext
         DestinationOption(Destination.PlayNow, "Play now", OptionGroup.PLAY, locked),
         DestinationOption(Destination.PlayNowStaged, "Play now (download first)", OptionGroup.PLAY, locked),
         DestinationOption(Destination.PlayNext, "Play next", OptionGroup.PLAY, locked),
+        DestinationOption(Destination.PlayShuffle, "Shuffle all", OptionGroup.PLAY, locked),
         DestinationOption(Destination.AddToQueue, "Add to queue", OptionGroup.PLAY, locked),
     )
     options += if (payload.isFavourite) {
@@ -148,6 +151,7 @@ private fun playlistOptions(payload: DragPayload.Playlist, context: DestinationC
         DestinationOption(Destination.PlayNow, "Play now", OptionGroup.PLAY, empty),
         DestinationOption(Destination.PlayNowStaged, "Play now (download first)", OptionGroup.PLAY, empty),
         DestinationOption(Destination.PlayNext, "Play next", OptionGroup.PLAY, empty),
+        DestinationOption(Destination.PlayShuffle, "Shuffle all", OptionGroup.PLAY, empty),
         DestinationOption(Destination.AddToQueue, "Add to queue", OptionGroup.PLAY, empty),
     )
     context.recentPlaylists

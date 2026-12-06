@@ -17,12 +17,17 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /** Where a requested download stands. A record with nothing in progress is absent from the map. */
 sealed interface DownloadState {
+    data object Queued : DownloadState
+    data object Paused : DownloadState
     /** `foc-cache` reports nothing while it fetches, so there is no fraction to show. */
     data object Running : DownloadState
 
@@ -70,6 +75,9 @@ class Downloads @Inject constructor(
 
     /** Guarded by itself. */
     private val jobs = HashMap<String, Job>()
+    private val pending = ArrayDeque<String>()
+    private val permits = Semaphore(MAX_CONCURRENT)
+    private val approveFlags = HashMap<String, Boolean>()
 
     /**
      * Starts downloading [recordKey]; does nothing if it is already running.
@@ -78,13 +86,63 @@ class Downloads @Inject constructor(
      */
     fun download(recordKey: String, approveSignature: Boolean = false) {
         synchronized(jobs) {
-            if (jobs[recordKey]?.isActive == true) return
-            jobs[recordKey] = scope.launch { run(recordKey, approveSignature) }
+            if (jobs[recordKey]?.isActive == true || recordKey in pending) return
+            pending.addLast(recordKey); approveFlags[recordKey] = approveSignature
+        }
+        _states.update { it + (recordKey to DownloadState.Queued) }
+        pump()
+    }
+
+    fun downloadAll(recordKeys: Collection<String>) { recordKeys.forEach { download(it) } }
+
+    /** Prepare All: enqueue every key (bounded concurrency, resumable, auto-retry). */
+    fun prepareAll(recordKeys: Collection<String>) = downloadAll(recordKeys)
+
+    fun pause(recordKey: String) {
+        synchronized(jobs) { pending.remove(recordKey); jobs.remove(recordKey) }?.cancel()
+        _states.update { it + (recordKey to DownloadState.Paused) }
+    }
+
+    fun resume(recordKey: String) {
+        _states.update { it - recordKey }
+        download(recordKey, approveFlags[recordKey] ?: false)
+    }
+
+    /** Move [recordKey] to the front of the queue (playback priority, gap 10). */
+    fun prioritize(recordKey: String) {
+        synchronized(jobs) {
+            if (pending.remove(recordKey)) pending.addFirst(recordKey)
+            else if (jobs[recordKey]?.isActive != true) { pending.addFirst(recordKey) }
+        }
+        if (_states.value[recordKey] == null) _states.update { it + (recordKey to DownloadState.Queued) }
+        pump()
+    }
+
+    fun queuedKeys(): List<String> = synchronized(jobs) { pending.toList() }
+
+    private fun pump() {
+        while (true) {
+            val next = synchronized(jobs) {
+                if (jobs.values.count { it.isActive } >= MAX_CONCURRENT) return
+                if (pending.isEmpty()) return
+                pending.removeFirst()
+            }
+            val approve = synchronized(jobs) { approveFlags[next] ?: false }
+            synchronized(jobs) { jobs[next] = scope.launch { permits.withPermit { runWithRetry(next, approve) } } }
         }
     }
 
-    fun downloadAll(recordKeys: Collection<String>) {
-        recordKeys.forEach { download(it) }
+    private suspend fun runWithRetry(recordKey: String, approveSignature: Boolean) {
+        var attempt = 0
+        while (true) {
+            run(recordKey, approveSignature)
+            val state = _states.value[recordKey]
+            if (state !is DownloadState.Failed || attempt >= MAX_RETRIES) break
+            attempt++; _states.update { it + (recordKey to DownloadState.Queued) }
+            delay(RETRY_DELAY_MS * attempt)
+        }
+        synchronized(jobs) { jobs.remove(recordKey) }
+        pump()
     }
 
     /** Removes [recordKey]'s content from the device. What is playing keeps its staged file until it ends. */
@@ -113,7 +171,7 @@ class Downloads @Inject constructor(
     suspend fun clearAll(walletAddress: String) {
         synchronized(jobs) {
             jobs.values.forEach { it.cancel() }
-            jobs.clear()
+            jobs.clear(); pending.clear()
         }
         val held = library.state.value.items.filter { it.offline != OfflineState.NOT_DOWNLOADED }
         havenCache.clearFor(walletAddress)
@@ -131,7 +189,7 @@ class Downloads @Inject constructor(
     suspend fun unlockedModeChanged(walletAddress: String, enabled: Boolean) {
         synchronized(jobs) {
             jobs.values.forEach { it.cancel() }
-            jobs.clear()
+            jobs.clear(); pending.clear()
         }
         val held = library.state.value.items.filter { it.offline != OfflineState.NOT_DOWNLOADED }
         if (!enabled) {
@@ -221,4 +279,6 @@ class Downloads @Inject constructor(
             _states.update { it + (recordKey to state) }
         }
     }
+
+    companion object { const val MAX_CONCURRENT = 2; const val MAX_RETRIES = 2; const val RETRY_DELAY_MS = 2_000L }
 }

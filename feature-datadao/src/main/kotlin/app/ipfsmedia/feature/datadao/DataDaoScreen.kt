@@ -180,6 +180,7 @@ private fun DaoHero(dao: DataDao, uploads: List<LibraryItem>) {
                 refusal = refusal,
                 choices = listOf(
                     SplitChoice("Play next", AppIcons.PlayNext, { actions.perform(Destination.PlayNext, payload) }, refusal),
+SplitChoice("Shuffle all", AppIcons.Shuffle, { actions.perform(Destination.PlayShuffle, payload) }, refusal),
                     SplitChoice("Add to queue", AppIcons.AddToQueue, { actions.perform(Destination.AddToQueue, payload) }, refusal),
                 ),
             )

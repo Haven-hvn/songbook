@@ -353,10 +353,12 @@ fun iconFor(destination: Destination) = when (destination) {
     Destination.PlayNow -> AppIcons.Play
     Destination.PlayNowStaged -> AppIcons.Download
     Destination.PlayNext -> AppIcons.PlayNext
+    Destination.PlayShuffle -> AppIcons.Shuffle
     Destination.AddToQueue, is Destination.QueueAt -> AppIcons.AddToQueue
     Destination.Favourite -> AppIcons.FavouriteOutline
     Destination.Unfavourite -> AppIcons.Favourite
     Destination.Download -> AppIcons.Download
+    Destination.Share -> AppIcons.Share
     is Destination.Playlist, is Destination.PlaylistAt -> AppIcons.Playlist
     Destination.NewPlaylist -> AppIcons.PlaylistAdd
     Destination.Follow -> AppIcons.Follow
