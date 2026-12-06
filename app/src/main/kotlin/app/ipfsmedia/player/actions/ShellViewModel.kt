@@ -16,6 +16,7 @@ import app.ipfsmedia.core.library.Origin
 import app.ipfsmedia.core.library.PUBLIC_GROUP_KEY
 import app.ipfsmedia.core.library.PlayableEntry
 import app.ipfsmedia.core.library.ShareLink
+import app.ipfsmedia.core.library.playEntries
 import app.ipfsmedia.core.library.PlaybackMode
 import app.ipfsmedia.core.library.PlaylistChoice
 import app.ipfsmedia.core.library.countOf
@@ -603,7 +604,14 @@ class ShellViewModel @Inject constructor(
                 }
             }
             Destination.PlayShuffle -> {
-                val outcome = player.playEntries(entries, shuffle = true)
+                // Song-level shuffle: expand whole albums to their songs where the song
+                // list is known, otherwise ExoPlayer would only shuffle album rows.
+                val expanded = entries.flatMap { e ->
+                    if (e.isWholeFile && e.kind == app.ipfsmedia.core.library.EntryKind.ALBUM)
+                        library.value.item(e.recordKey)?.playEntries()?.takeIf { it.size > 1 } ?: listOf(e)
+                    else listOf(e)
+                }
+                val outcome = player.playEntries(expanded, shuffle = true)
                 entries.firstOrNull()?.let { downloads.prioritize(it.recordKey) }
                 maybeOpenVideo(entries, 0)
                 report(outcome, "Shuffling $label")
