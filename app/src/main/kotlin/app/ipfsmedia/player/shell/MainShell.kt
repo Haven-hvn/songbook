@@ -283,7 +283,7 @@ fun MainShell(shell: ShellViewModel, installers: Set<EntryProviderInstaller>, si
                             }
                         }
                     }
-                    if (navigation.current !is NowPlayingRoute) PlayerBar(
+                    if (navigation.current !is NowPlayingRoute || playerState.blocked != null) PlayerBar(
                         shell = shell,
                         queueOpen = queueOpen,
                         onToggleQueue = { queueOpen = !queueOpen },

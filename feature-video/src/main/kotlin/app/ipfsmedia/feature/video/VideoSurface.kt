@@ -55,6 +55,9 @@ import app.ipfsmedia.core.design.StageInfo
 import app.ipfsmedia.core.design.VIDEO_ASPECT
 import app.ipfsmedia.core.design.appColors
 import app.ipfsmedia.core.library.ShortcutAction
+import app.ipfsmedia.core.player.Blocked
+import androidx.compose.material3.Button
+import androidx.compose.material3.TextButton
 import kotlinx.coroutines.delay
 
 /**
@@ -149,6 +152,36 @@ fun VideoPlayerBox(
                         .background(colors.scrim, Radius.md)
                         .padding(Space.x3),
                 )
+            }
+            state.blocked?.let { blocked ->
+                // The "Sign and play" banner must live here too: in full screen the shell
+                // (and its player-bar banner) is replaced by this surface, so without it a
+                // member-gated video sits on "Checking your access…" with no way forward.
+                Column(
+                    modifier = Modifier.align(Alignment.Center).fillMaxWidth(STAGE_WIDTH_FRACTION)
+                        .background(colors.scrim, Radius.md).padding(Space.x3),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(Space.x2),
+                ) {
+                    when (blocked) {
+                        is Blocked.NeedsSignature -> {
+                            Text(text = "“${blocked.title}” is for members.", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
+                            Text(text = "Your wallet will ask for one signature. It costs nothing.", style = MaterialTheme.typography.bodySmall, color = colors.textPrimary)
+                            Row(horizontalArrangement = Arrangement.spacedBy(Space.x2)) {
+                                if (state.hasNext) TextButton(onClick = { connection.next() }) { Text("Skip") }
+                                Button(onClick = { connection.approveSignature() }) { Text("Sign and play") }
+                            }
+                        }
+                        is Blocked.Failed -> {
+                            Text(text = "“${blocked.title}”: ${blocked.message.what}", style = MaterialTheme.typography.titleSmall, color = colors.textPrimary)
+                            blocked.message.todo?.let { Text(text = it, style = MaterialTheme.typography.bodySmall, color = colors.textPrimary) }
+                            Row(horizontalArrangement = Arrangement.spacedBy(Space.x2)) {
+                                if (state.hasNext) TextButton(onClick = { connection.next() }) { Text("Skip") }
+                                Button(onClick = { connection.retry() }) { Text("Try again") }
+                            }
+                        }
+                    }
+                }
             }
             AnimatedVisibility(
                 visible = controlsVisible,
