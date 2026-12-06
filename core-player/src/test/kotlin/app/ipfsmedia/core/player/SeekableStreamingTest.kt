@@ -215,7 +215,7 @@ class SeekableStreamingTest {
         writeProtoBytes(root, 1, byteArrayOf(0x08, 0x02))
         for (leaf in leaves) {
             val link = ByteArrayOutputStream()
-            writeProtoBytes(link, 1, multihash(leaf))
+            writeProtoBytes(link, 1, cid(RAW_CODEC, leaf))
             writeProtoVarintField(link, 3, leaf.size.toLong())
             writeProtoBytes(root, 2, link.toByteArray())
         }
@@ -248,12 +248,12 @@ class SeekableStreamingTest {
             pos = end
         }
         val intermediates = leaves.chunked(group).map { chunk ->
-            dagPbNode(chunk.map { multihash(it) to it.size.toLong() })
+            dagPbNode(chunk.map { cid(RAW_CODEC, it) to it.size.toLong() })
         }
         val root = dagPbNode(
             intermediates.mapIndexed { i, node ->
                 val chunk = leaves.chunked(group)[i]
-                multihash(node) to chunk.sumOf { it.size }.toLong()
+                cid(DAG_PB_CODEC, node) to chunk.sumOf { it.size }.toLong()
             },
         )
         val out = ByteArrayOutputStream()

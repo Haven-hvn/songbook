@@ -93,7 +93,13 @@ private fun parseDagPbLinksWithSizes(node: ByteArray): List<DagPbLink>? {
                             2L -> {
                                 val (llen, lstart) = varintAt(q) ?: return null
                                 if (llen < 0 || lstart + llen > end) return null
-                                if (ltag ushr 3 == 1L) hash = node.copyOfRange(lstart, (lstart + llen).toInt())
+                                if (ltag ushr 3 == 1L) {
+                                    val raw = node.copyOfRange(lstart, (lstart + llen).toInt())
+                                    // JS importers (Helia/@ipld/dag-pb) write the full
+                                    // CIDv1 bytes here, not a bare multihash; normalize
+                                    // so link hashes compare equal to CID multihashes.
+                                    hash = parseCidBytes(raw, 0)?.multihash ?: raw
+                                }
                                 q = (lstart + llen).toInt()
                             }
                             else -> return null
@@ -237,10 +243,174 @@ internal object CarFastIndex {
                 return extents
             }
             if (!missingNode || window >= minOf(total - firstFramePos, MAX_TAIL_WINDOW_BYTES.toLong())) {
-                return null
+                // Arithmetic layouts declined: fall back to a frame walk that
+                // maps every block by CID and emits leaves in DAG order, so
+                // any block order (DFS, interleaved, shuffled) and dag-pb
+                // leaves still index without scanning payload bytes.
+                return walkIndex(readAt, total, firstFramePos)
             }
             window = minOf(window * 4, total - firstFramePos, MAX_TAIL_WINDOW_BYTES.toLong())
         }
+    }
+
+    private class WalkedNode(val payload: ByteArray, val payloadStart: Long)
+
+    /**
+     * Frame-walk index: one small header read per frame (payloads skipped by
+     * length), blocks keyed by CID multihash, then the UnixFS tree expanded
+     * in link order. Handles block orders and leaf encodings the arithmetic
+     * layouts cannot, at O(blocks) header reads instead of O(bytes).
+     */
+    private fun walkIndex(
+        readAt: (Long, Int) -> ByteArray,
+        total: Long,
+        firstFramePos: Long,
+    ): List<CarExtent>? {
+        val rawByHash = HashMap<String, CarExtent>()
+        val nodesByHash = HashMap<String, WalkedNode>()
+        var pos = firstFramePos
+        while (pos < total) {
+            val head = readAt(pos, minOf(256L, total - pos).toInt())
+            val (frameLen, cidStart) = readVarintBytes(head, 0) ?: return null
+            val cid = parseCidBytes(head, cidStart) ?: return null
+            val payloadStart = pos + cidStart + cid.length
+            val payloadLen = frameLen - cid.length
+            if (payloadLen < 0 || payloadStart + payloadLen > total) return null
+            val key = cid.multihash.toHex()
+            when (cid.codec) {
+                RAW_CODEC -> rawByHash.putIfAbsent(key, CarExtent(0, payloadStart, payloadLen))
+                DAG_PB_CODEC -> {
+                    if (payloadLen > 16 * 1024 * 1024) return null
+                    val payload = readAt(payloadStart, payloadLen.toInt())
+                    nodesByHash.putIfAbsent(key, WalkedNode(payload, payloadStart))
+                }
+                else -> return null
+            }
+            pos = payloadStart + payloadLen
+        }
+        if (nodesByHash.isEmpty()) return null
+        // Root = a dag-pb node no other node links to.
+        val referenced = HashSet<String>()
+        for (node in nodesByHash.values) {
+            parseDagPbLinksWithSizes(node.payload)?.forEach { referenced += it.hash.toHex() }
+        }
+        val roots = nodesByHash.entries.filter { it.key !in referenced }.map { it.value }
+        if (roots.isEmpty()) return null
+        for (root in roots) {
+            val ordered = expandWalked(root, nodesByHash, rawByHash, depth = 0) ?: continue
+            if (ordered.isEmpty()) continue
+            var logical = 0L
+            val extents = ordered.map { e ->
+                CarExtent(logical, e.fileStart, e.length).also { logical += e.length }
+            }
+            // When the root declares a UnixFS file size, it must match exactly.
+            val declared = unixFsInfo(root.payload)?.fileSize
+            if (declared != null && declared != logical) continue
+            return extents
+        }
+        return null
+    }
+
+    private fun expandWalked(
+        node: WalkedNode,
+        nodesByHash: Map<String, WalkedNode>,
+        rawByHash: Map<String, CarExtent>,
+        depth: Int,
+    ): List<CarExtent>? {
+        if (depth > MAX_TREE_DEPTH) return null
+        val links = parseDagPbLinksWithSizes(node.payload) ?: return null
+        if (links.isEmpty()) {
+            // Inline data (single-block file or dag-pb leaf reached as root).
+            val info = unixFsInfo(node.payload) ?: return null
+            val data = info.dataRange ?: return null
+            return listOf(CarExtent(0, node.payloadStart + data.first, data.second.toLong()))
+        }
+        val out = mutableListOf<CarExtent>()
+        for (link in links) {
+            val key = link.hash.toHex()
+            val child = nodesByHash[key]
+            if (child != null && !child.payload.contentEquals(node.payload)) {
+                val childLinks = parseDagPbLinksWithSizes(child.payload) ?: return null
+                if (childLinks.isNotEmpty()) {
+                    out += expandWalked(child, nodesByHash, rawByHash, depth + 1) ?: return null
+                } else {
+                    // dag-pb leaf: file bytes are its UnixFS Data payload.
+                    val info = unixFsInfo(child.payload) ?: return null
+                    val data = info.dataRange ?: return null
+                    out += CarExtent(0, child.payloadStart + data.first, data.second.toLong())
+                }
+            } else {
+                out += rawByHash[key] ?: return null
+            }
+        }
+        return out
+    }
+
+    class UnixFsInfo(val dataRange: Pair<Int, Int>?, val fileSize: Long?)
+
+    /** Locates the UnixFS Data bytes (PBNode field 1 -> UnixFS field 2) and file size (field 3). */
+    fun unixFsInfo(node: ByteArray): UnixFsInfo? {
+        // PBNode field 1 holds the UnixFS message.
+        var pos = 0
+        var unix: ByteArray? = null
+        var unixStart = 0
+        while (pos < node.size) {
+            val (tag, afterTag) = readVarintBytes(node, pos) ?: return null
+            pos = afterTag
+            when (tag and 0x07) {
+                0L -> pos = readVarintBytes(node, pos)?.second ?: return null
+                1L -> pos += 8
+                5L -> pos += 4
+                2L -> {
+                    val (len, start) = readVarintBytes(node, pos) ?: return null
+                    if (len < 0 || start + len > node.size) return null
+                    if (tag ushr 3 == 1L) {
+                        unix = node.copyOfRange(start, (start + len).toInt())
+                        unixStart = start
+                    }
+                    pos = (start + len).toInt()
+                }
+                else -> return null
+            }
+        }
+        val msg = unix ?: return UnixFsInfo(null, null)
+        var dataRange: Pair<Int, Int>? = null
+        var fileSize: Long? = null
+        pos = 0
+        while (pos < msg.size) {
+            val (tag, afterTag) = readVarintBytes(msg, pos) ?: return null
+            pos = afterTag
+            when (tag and 0x07) {
+                0L -> {
+                    val (v, next) = readVarintBytes(msg, pos) ?: return null
+                    if (tag ushr 3 == 3L) fileSize = v
+                    pos = next
+                }
+                1L -> pos += 8
+                5L -> pos += 4
+                2L -> {
+                    val (len, start) = readVarintBytes(msg, pos) ?: return null
+                    if (len < 0 || start + len > msg.size) return null
+                    if (tag ushr 3 == 2L) dataRange = (unixStart + start) to len.toInt()
+                    pos = (start + len).toInt()
+                }
+                else -> return null
+            }
+        }
+        return UnixFsInfo(dataRange, fileSize)
+    }
+
+    /**
+     * Extent of the file bytes inside a link-less dag-pb node (a `--raw-leaves=false`
+     * leaf, or a single-block file whose root carries data inline); null for
+     * tree nodes, which carry no file bytes of their own.
+     */
+    fun inlineDataExtent(payload: ByteArray, payloadStart: Long, logical: Long): CarExtent? {
+        val links = parseDagPbLinksWithSizes(payload) ?: return null
+        if (links.isNotEmpty()) return null
+        val data = unixFsInfo(payload)?.dataRange ?: return null
+        if (data.second <= 0) return null
+        return CarExtent(logical, payloadStart + data.first, data.second.toLong())
     }
 
     /** Leaf sizes in order, expanding intermediate dag-pb nodes by multihash. */
@@ -399,7 +569,18 @@ class CarFeeRangeSource(file: File) : FeeRangeSource, java.io.Closeable {
                     extents += CarExtent(logical, payloadStart, payloadLen)
                     logical += payloadLen
                 }
-                DAG_PB_CODEC -> Unit // directory node: not part of the blob, as in stripCarContainer
+                DAG_PB_CODEC -> {
+                    // Tree nodes carry no file bytes, but a link-less node is a
+                    // dag-pb leaf (or inline root): its UnixFS Data is blob bytes.
+                    if (payloadLen <= 16 * 1024 * 1024) {
+                        raf.seek(payloadStart)
+                        val payload = ByteArray(payloadLen.toInt()).also { raf.readFully(it) }
+                        CarFastIndex.inlineDataExtent(payload, payloadStart, logical)?.let {
+                            extents += it
+                            logical += it.length
+                        }
+                    }
+                }
                 else -> throw IOException("Unsupported CAR block codec 0x${cid.first.toString(16)}")
             }
             pos = payloadStart + payloadLen
@@ -750,7 +931,17 @@ class ProgressiveCarFeeRangeSource(
                     extents += CarExtent(indexedLogical, payloadStart, payloadLen)
                     indexedLogical += payloadLen
                 }
-                DAG_PB_CODEC -> Unit
+                DAG_PB_CODEC -> {
+                    // As in CarFeeRangeSource: a link-less dag-pb node is a leaf
+                    // whose UnixFS Data is blob bytes; tree nodes contribute none.
+                    if (payloadLen <= 16 * 1024 * 1024) {
+                        val payload = piece.readAt(payloadStart, payloadLen.toInt())
+                        CarFastIndex.inlineDataExtent(payload, payloadStart, indexedLogical)?.let {
+                            extents += it
+                            indexedLogical += it.length
+                        }
+                    }
+                }
                 else -> throw IOException("Unsupported CAR block codec 0x${codec.toString(16)}")
             }
             nextFilePos = payloadStart + payloadLen
