@@ -110,6 +110,7 @@ fun VideoPlayerBox(
     var touched by remember { mutableIntStateOf(0) }
     var pinned by remember { mutableStateOf(true) }
     var rotation by remember { mutableStateOf(0) }
+    var controlsHidden by remember { mutableStateOf(false) }
 
     // Controls stay while paused or waiting; while playing they go a moment after the last touch.
     LaunchedEffect(touched, state.isPlaying) {
@@ -119,7 +120,7 @@ fun VideoPlayerBox(
             pinned = false
         }
     }
-    val controlsVisible = pinned || hovered || !state.isPlaying
+    val controlsVisible = !controlsHidden && (pinned || hovered || !state.isPlaying)
 
     Box(
         modifier = modifier
@@ -127,7 +128,8 @@ fun VideoPlayerBox(
             .pointerInput(Unit) {
                 detectTapGestures(
                     onTap = {
-                        if (pinned) pinned = false else touched++
+                        if (controlsHidden) controlsHidden = false
+                        else if (pinned) pinned = false else touched++
                     },
                     onDoubleTap = { at ->
                         // Either side of the picture: back or forward ten seconds.
@@ -152,6 +154,9 @@ fun VideoPlayerBox(
                         .background(colors.scrim, Radius.md)
                         .padding(Space.x3),
                 )
+            }
+            if (controlsHidden) {
+                IconAction(icon = AppIcons.ExpandLess, label = "Show controls", onClick = { controlsHidden = false }, tint = colors.textPrimary, modifier = Modifier.align(Alignment.BottomEnd).padding(Space.x3))
             }
             state.blocked?.let { blocked ->
                 // The "Sign and play" banner must live here too: in full screen the shell
@@ -253,7 +258,7 @@ fun VideoPlayerBox(
                         IconAction(icon = AppIcons.SkipPrevious, label = "Previous", onClick = { connection.previous(); touched++ }, enabled = true, tint = colors.textPrimary)
                         IconAction(icon = AppIcons.SkipNext, label = "Next", onClick = { connection.next(); touched++ }, enabled = state.hasNext, tint = colors.textPrimary)
                         IconAction(icon = AppIcons.Rotate, label = "Rotate video", onClick = { rotation = (rotation + 90) % 360; touched++ }, tint = colors.textPrimary)
-                        IconAction(icon = if (pinned) AppIcons.ExpandMore else AppIcons.ExpandLess, label = if (pinned) "Hide controls" else "Show controls", onClick = { pinned = !pinned }, tint = colors.textPrimary)
+                        IconAction(icon = if (controlsHidden) AppIcons.ExpandLess else AppIcons.ExpandMore, label = if (controlsHidden) "Show controls" else "Hide controls", onClick = { controlsHidden = !controlsHidden }, tint = colors.textPrimary)
                         IconAction(
                             icon = if (fullscreen) AppIcons.FullscreenExit else AppIcons.Fullscreen,
                             label = if (fullscreen) "Leave full screen" else "Full screen",
