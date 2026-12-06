@@ -71,7 +71,7 @@ fun VideoSurface(player: Player?, aspectRatio: Float?, modifier: Modifier = Modi
     ) {
         AndroidView(
             factory = { context -> SurfaceView(context).also { surface = it } },
-            modifier = Modifier.aspectRatio(effectiveAspect ?: VIDEO_ASPECT).then(graphicsLayer { rotationZ = rotationDegrees.toFloat() }),
+            modifier = Modifier.aspectRatio(effectiveAspect ?: VIDEO_ASPECT).graphicsLayer { rotationZ = rotationDegrees.toFloat() },
         )
     }
     DisposableEffect(player, surface) {
