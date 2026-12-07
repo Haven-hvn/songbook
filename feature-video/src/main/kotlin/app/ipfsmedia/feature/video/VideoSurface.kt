@@ -1,6 +1,6 @@
 package app.ipfsmedia.feature.video
 
-import android.view.SurfaceView
+import android.view.TextureView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -11,12 +11,13 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -66,22 +67,34 @@ import kotlinx.coroutines.delay
  */
 @Composable
 fun VideoSurface(player: Player?, aspectRatio: Float?, modifier: Modifier = Modifier, rotationDegrees: Int = 0) {
-    val effectiveAspect = aspectRatio?.takeIf { it > 0f }?.let { if (rotationDegrees % 180 == 90) 1f / it else it }
-    var surface by remember { mutableStateOf<SurfaceView?>(null) }
-    Box(
+    val videoAspect = aspectRatio?.takeIf { it > 0f } ?: VIDEO_ASPECT
+    var textureView by remember { mutableStateOf<TextureView?>(null) }
+    BoxWithConstraints(
         modifier = modifier.background(MaterialTheme.colorScheme.scrim),
         contentAlignment = Alignment.Center,
     ) {
+        val quarterTurn = rotationDegrees % 180 == 90
+        val (tvWidth, tvHeight) = if (quarterTurn) {
+            // After a 90°/270° rotation, visual width is tvHeight and visual height is tvWidth.
+            // Keep the TextureView at the video's natural aspect ratio so frames are not distorted.
+            val h = minOf(maxWidth, maxHeight / videoAspect)
+            (h * videoAspect) to h
+        } else {
+            val w = minOf(maxWidth, maxHeight * videoAspect)
+            w to (w / videoAspect)
+        }
         AndroidView(
-            factory = { context -> SurfaceView(context).also { surface = it } },
-            modifier = Modifier.aspectRatio(effectiveAspect ?: VIDEO_ASPECT).graphicsLayer { rotationZ = rotationDegrees.toFloat() },
+            factory = { context -> TextureView(context).also { textureView = it } },
+            modifier = Modifier
+                .requiredSize(tvWidth, tvHeight)
+                .graphicsLayer { rotationZ = rotationDegrees.toFloat() },
         )
     }
-    DisposableEffect(player, surface) {
-        val view = surface
-        if (player != null && view != null) player.setVideoSurfaceView(view)
+    DisposableEffect(player, textureView) {
+        val view = textureView
+        if (player != null && view != null) player.setVideoTextureView(view)
         onDispose {
-            if (player != null && view != null) player.clearVideoSurfaceView(view)
+            if (player != null && view != null) player.clearVideoTextureView(view)
         }
     }
 }
