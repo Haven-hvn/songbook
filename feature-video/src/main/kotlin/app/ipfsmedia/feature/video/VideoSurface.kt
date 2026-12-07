@@ -1,5 +1,6 @@
 package app.ipfsmedia.feature.video
 
+import android.graphics.Matrix
 import android.view.TextureView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -11,13 +12,12 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -68,26 +68,44 @@ import kotlinx.coroutines.delay
 @Composable
 fun VideoSurface(player: Player?, aspectRatio: Float?, modifier: Modifier = Modifier, rotationDegrees: Int = 0) {
     val videoAspect = aspectRatio?.takeIf { it > 0f } ?: VIDEO_ASPECT
+    val displayAspect = if (rotationDegrees % 180 == 90) 1f / videoAspect else videoAspect
     var textureView by remember { mutableStateOf<TextureView?>(null) }
-    BoxWithConstraints(
+
+    fun applyTransform(view: TextureView, degrees: Int) {
+        val w = view.width.toFloat()
+        val h = view.height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val matrix = Matrix()
+        val cx = w / 2f
+        val cy = h / 2f
+        if (degrees % 360 != 0) {
+            matrix.postRotate(degrees.toFloat(), cx, cy)
+            if (degrees % 180 == 90) {
+                matrix.postScale(w / h, h / w, cx, cy)
+            }
+        }
+        view.setTransform(matrix)
+        view.invalidate()
+    }
+
+    Box(
         modifier = modifier.background(MaterialTheme.colorScheme.scrim),
         contentAlignment = Alignment.Center,
     ) {
-        val quarterTurn = rotationDegrees % 180 == 90
-        val (tvWidth, tvHeight) = if (quarterTurn) {
-            // After a 90°/270° rotation, visual width is tvHeight and visual height is tvWidth.
-            // Keep the TextureView at the video's natural aspect ratio so frames are not distorted.
-            val h = minOf(maxWidth, maxHeight / videoAspect)
-            (h * videoAspect) to h
-        } else {
-            val w = minOf(maxWidth, maxHeight * videoAspect)
-            w to (w / videoAspect)
-        }
         AndroidView(
-            factory = { context -> TextureView(context).also { textureView = it } },
-            modifier = Modifier
-                .requiredSize(tvWidth, tvHeight)
-                .graphicsLayer { rotationZ = rotationDegrees.toFloat() },
+            factory = { context ->
+                TextureView(context).also { tv ->
+                    textureView = tv
+                    tv.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                        applyTransform(v as TextureView, (v.tag as? Int) ?: 0)
+                    }
+                }
+            },
+            update = { tv ->
+                tv.tag = rotationDegrees
+                applyTransform(tv, rotationDegrees)
+            },
+            modifier = Modifier.aspectRatio(displayAspect),
         )
     }
     DisposableEffect(player, textureView) {
