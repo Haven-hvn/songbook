@@ -163,8 +163,8 @@ fun VideoPlayerBox(
                         else if (pinned) pinned = false else touched++
                     },
                     onDoubleTap = { at ->
-                        // Either side of the picture: back or forward ten seconds.
-                        connection.seekBy(if (at.x < size.width / 2) -Gestures.KEY_SEEK_MS else Gestures.KEY_SEEK_MS)
+                        // Either side of the picture: back or forward one minute.
+                        connection.seekBy(if (at.x < size.width / 2) -VIDEO_SEEK_MS else VIDEO_SEEK_MS)
                         touched++
                     },
                 )
@@ -245,15 +245,25 @@ fun VideoPlayerBox(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(Space.x1),
                     ) {
+                        val iconRotate = Modifier.graphicsLayer { rotationZ = rotation.toFloat() }
+                        IconAction(
+                            icon = AppIcons.SkipPrevious,
+                            label = "Previous",
+                            onClick = { connection.previous(); touched++ },
+                            enabled = true,
+                            tint = colors.textPrimary,
+                            modifier = iconRotate,
+                        )
                         IconAction(
                             icon = AppIcons.Replay10,
-                            label = "Back 10 seconds",
+                            label = "Back 1 minute",
                             onClick = {
-                                connection.seekBy(-Gestures.KEY_SEEK_MS)
+                                connection.seekBy(-VIDEO_SEEK_MS)
                                 touched++
                             },
                             shortcut = ShortcutAction.SEEK_BACK,
                             tint = colors.textPrimary,
+                            modifier = iconRotate,
                         )
                         IconAction(
                             icon = if (state.showsPause) AppIcons.Pause else AppIcons.Play,
@@ -265,16 +275,26 @@ fun VideoPlayerBox(
                             shortcut = ShortcutAction.PLAY_PAUSE,
                             tint = colors.textPrimary,
                             large = true,
+                            modifier = iconRotate,
                         )
                         IconAction(
                             icon = AppIcons.Forward10,
-                            label = "Forward 10 seconds",
+                            label = "Forward 1 minute",
                             onClick = {
-                                connection.seekBy(Gestures.KEY_SEEK_MS)
+                                connection.seekBy(VIDEO_SEEK_MS)
                                 touched++
                             },
                             shortcut = ShortcutAction.SEEK_FORWARD,
                             tint = colors.textPrimary,
+                            modifier = iconRotate,
+                        )
+                        IconAction(
+                            icon = AppIcons.SkipNext,
+                            label = "Next",
+                            onClick = { connection.next(); touched++ },
+                            enabled = state.hasNext,
+                            tint = colors.textPrimary,
+                            modifier = iconRotate,
                         )
                         Text(
                             text = state.current?.entry?.title.orEmpty(),
@@ -286,16 +306,15 @@ fun VideoPlayerBox(
                                 .weight(1f)
                                 .padding(horizontal = Space.x2),
                         )
-                        IconAction(icon = AppIcons.SkipPrevious, label = "Previous", onClick = { connection.previous(); touched++ }, enabled = true, tint = colors.textPrimary)
-                        IconAction(icon = AppIcons.SkipNext, label = "Next", onClick = { connection.next(); touched++ }, enabled = state.hasNext, tint = colors.textPrimary)
-                        IconAction(icon = AppIcons.Rotate, label = "Rotate video", onClick = { rotation = (rotation + 90) % 360; touched++ }, tint = colors.textPrimary)
-                        IconAction(icon = if (controlsHidden) AppIcons.ExpandLess else AppIcons.ExpandMore, label = if (controlsHidden) "Show controls" else "Hide controls", onClick = { controlsHidden = !controlsHidden }, tint = colors.textPrimary)
+                        IconAction(icon = AppIcons.Rotate, label = "Rotate video", onClick = { rotation = (rotation + 90) % 360; touched++ }, tint = colors.textPrimary, modifier = iconRotate)
+                        IconAction(icon = if (controlsHidden) AppIcons.ExpandLess else AppIcons.ExpandMore, label = if (controlsHidden) "Show controls" else "Hide controls", onClick = { controlsHidden = !controlsHidden }, tint = colors.textPrimary, modifier = iconRotate)
                         IconAction(
                             icon = if (fullscreen) AppIcons.FullscreenExit else AppIcons.Fullscreen,
                             label = if (fullscreen) "Leave full screen" else "Full screen",
                             onClick = onToggleFullscreen,
                             shortcut = ShortcutAction.FULLSCREEN,
                             tint = colors.textPrimary,
+                            modifier = iconRotate,
                         )
                     }
                 }
@@ -345,3 +364,4 @@ fun PictureInPictureVideo() {
 }
 
 private const val STAGE_WIDTH_FRACTION = 0.6f
+private const val VIDEO_SEEK_MS = 60_000L
