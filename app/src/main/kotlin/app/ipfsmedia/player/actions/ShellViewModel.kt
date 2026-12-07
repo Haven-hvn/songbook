@@ -606,14 +606,14 @@ class ShellViewModel @Inject constructor(
             Destination.PlayShuffle -> {
                 // Song-level shuffle: expand whole albums to their songs where the song
                 // list is known, otherwise ExoPlayer would only shuffle album rows.
-                val expanded = entries.flatMap { e ->
+                val shuffled = entries.flatMap { e ->
                     if (e.isWholeFile && e.kind == app.ipfsmedia.core.library.EntryKind.ALBUM)
                         library.value.item(e.recordKey)?.playEntries()?.takeIf { it.size > 1 } ?: listOf(e)
                     else listOf(e)
-                }
-                val outcome = player.playEntries(expanded, shuffle = true)
-                entries.firstOrNull()?.let { downloads.prioritize(it.recordKey) }
-                maybeOpenVideo(entries, 0)
+                }.shuffled()
+                val outcome = player.playEntries(shuffled, shuffle = true)
+                shuffled.firstOrNull()?.let { downloads.prioritize(it.recordKey) }
+                maybeOpenVideo(shuffled, 0)
                 report(outcome, "Shuffling $label")
             }
             Destination.PlayNext -> report(player.playNext(entries), "Playing $label next")
